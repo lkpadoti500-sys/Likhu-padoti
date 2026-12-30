@@ -1,0 +1,6 @@
+{
+  "name": "Obsidian Vault",
+  "description": "Private encrypted photo and video vault with Android Keystore security, PIN and biometric lock, Photo Picker import, and built-in media viewer.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Strictly expose ONLY the temporary external playback cache subdirectory.
+         Never expose filesDir/vault_media, filesDir/vault_thumbs, or databases. -->
+    <cache-path
+        name="external_playback"
+        path="external_playback/" />
+</paths>
