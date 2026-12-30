@@ -11,7 +11,7 @@ import com.example.data.local.entity.VaultMediaEntity
 
 @Database(
     entities = [VaultMediaEntity::class],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class VaultDatabase : RoomDatabase() {
@@ -49,6 +49,17 @@ abstract class VaultDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE vault_media ADD COLUMN original_relative_path TEXT NOT NULL DEFAULT ''"
+                )
+                db.execSQL(
+                    "ALTER TABLE vault_media ADD COLUMN original_volume_name TEXT NOT NULL DEFAULT ''"
+                )
+            }
+        }
+
         @Volatile
         private var INSTANCE: VaultDatabase? = null
 
@@ -59,7 +70,7 @@ abstract class VaultDatabase : RoomDatabase() {
                     VaultDatabase::class.java,
                     DB_NAME
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .build()
                     .also { INSTANCE = it }
             }

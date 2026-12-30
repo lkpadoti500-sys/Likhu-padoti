@@ -174,6 +174,14 @@ fun VaultNavHost(
                 onRequestDelete = viewModel::requestDelete,
                 onConfirmDelete = viewModel::confirmDelete,
                 onDismissDelete = viewModel::dismissDelete,
+                onRequestRestore = viewModel::requestRestore,
+                onConfirmRestore = viewModel::confirmRestore,
+                onDismissRestore = viewModel::dismissRestore,
+                onLegacyRestorePermissionResult = { granted ->
+                    container.suppressNextBackgroundLock = false
+                    viewModel.onLegacyRestorePermissionResult(granted)
+                },
+                onPrepareSystemDialog = { container.suppressNextBackgroundLock = true },
                 onLockVault = onLockVault,
                 onOpenSettings = onOpenSettings,
                 onClearStatusMessage = viewModel::clearStatusMessage,
@@ -257,7 +265,19 @@ fun VaultNavHost(
                 onRequestDelete = viewModel::requestDelete,
                 onConfirmDelete = viewModel::confirmDelete,
                 onDismissDelete = viewModel::dismissDelete,
-                onBack = { navController.popBackStack() }
+                onRequestRestore = viewModel::requestRestore,
+                onConfirmRestore = viewModel::confirmRestore,
+                onDismissRestore = viewModel::dismissRestore,
+                onLegacyRestorePermissionResult = { granted ->
+                    container.suppressNextBackgroundLock = false
+                    viewModel.onLegacyRestorePermissionResult(granted)
+                },
+                onClearStatusMessage = viewModel::clearStatusMessage,
+                onPrepareSystemDialog = { container.suppressNextBackgroundLock = true },
+                onBack = {
+                    container.suppressNextBackgroundLock = false
+                    navController.popBackStack()
+                }
             )
         }
     }

@@ -1,5 +1,8 @@
 package com.example.ui.home
 
+import android.Manifest
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -44,6 +47,7 @@ import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.PhotoLibrary
+import androidx.compose.material.icons.outlined.Restore
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.Videocam
@@ -96,6 +100,7 @@ import com.example.domain.model.VaultMediaItem
 import com.example.domain.model.VaultStats
 import com.example.domain.model.ViewMode
 import com.example.ui.components.MediaDetailsSheet
+import com.example.ui.components.RestoreMediaDialog
 import com.example.ui.components.VaultFormatters
 import com.example.ui.components.VaultLogoMark
 
@@ -115,12 +120,28 @@ fun VaultHomeScreen(
     onRequestDelete: (VaultMediaItem) -> Unit,
     onConfirmDelete: () -> Unit,
     onDismissDelete: () -> Unit,
+    onRequestRestore: (VaultMediaItem) -> Unit,
+    onConfirmRestore: (Boolean) -> Unit,
+    onDismissRestore: () -> Unit,
+    onLegacyRestorePermissionResult: (Boolean) -> Unit,
+    onPrepareSystemDialog: () -> Unit,
     onLockVault: () -> Unit,
     onOpenSettings: () -> Unit,
     onClearStatusMessage: () -> Unit,
     loadThumbnail: suspend (VaultMediaItem) -> ByteArray?
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
+    val legacyWritePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+        onResult = onLegacyRestorePermissionResult
+    )
+
+    LaunchedEffect(uiState.restoreState?.needsLegacyPermission) {
+        if (uiState.restoreState?.needsLegacyPermission == true) {
+            onPrepareSystemDialog()
+            legacyWritePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        }
+    }
 
     LaunchedEffect(uiState.statusMessage) {
         val msg = uiState.statusMessage
@@ -234,6 +255,7 @@ fun VaultHomeScreen(
                                 item = item,
                                 loadThumbnail = loadThumbnail,
                                 onClick = { onOpenMedia(item) },
+                                onRestoreClick = { onRequestRestore(item) },
                                 onInfoClick = { onOpenDetails(item) },
                                 onDeleteClick = { onRequestDelete(item) }
                             )
@@ -290,12 +312,28 @@ fun VaultHomeScreen(
         )
     }
 
+    uiState.restoreState?.let { restore ->
+        if (!restore.needsLegacyPermission) {
+            RestoreMediaDialog(
+                item = restore.item,
+                isRestoring = restore.isRestoring,
+                initialRemoveFromVault = restore.lastRemoveFromVault,
+                onConfirm = onConfirmRestore,
+                onDismiss = onDismissRestore
+            )
+        }
+    }
+
     uiState.detailsItem?.let { item ->
         MediaDetailsSheet(
             item = item,
             isVerifying = uiState.isVerifyingIntegrity,
             verificationResultText = uiState.verificationMessage,
             onVerifyIntegrity = onVerifyDetailsItem,
+            onRestore = {
+                onDismissDetails()
+                onRequestRestore(item)
+            },
             onDelete = { onRequestDelete(item) },
             onDismiss = onDismissDetails
         )
@@ -846,22 +884,13 @@ private fun VaultGridThumbnailCard(
         }
 
         if (item.mediaType == MediaType.VIDEO) {
-            // Subtle bottom gradient scrim for video duration legibility
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(38.dp)
-                    .align(Alignment.BottomCenter)
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.78f))
-                        )
-                    )
-            )
             Row(
                 modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(6.dp),
+                    .align(Alignment.TopEnd)
+                    .padding(6.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Color.Black.copy(alpha = 0.68f))
+                    .padding(horizontal = 5.dp, vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(2.dp)
             ) {
@@ -869,7 +898,7 @@ private fun VaultGridThumbnailCard(
                     imageVector = Icons.Rounded.PlayArrow,
                     contentDescription = null,
                     tint = Color.White,
-                    modifier = Modifier.size(14.dp)
+                    modifier = Modifier.size(13.dp)
                 )
                 Text(
                     text = VaultFormatters.formatDuration(item.durationMs),
@@ -878,6 +907,30 @@ private fun VaultGridThumbnailCard(
                 )
             }
         }
+
+        // Always show original filename on both photos and videos in grid view.
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(42.dp)
+                .align(Alignment.BottomCenter)
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.84f))
+                    )
+                )
+        )
+        Text(
+            text = item.displayName,
+            style = MaterialTheme.typography.labelSmall,
+            color = Color.White,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .fillMaxWidth()
+                .padding(horizontal = 7.dp, vertical = 6.dp)
+        )
     }
 }
 
@@ -886,6 +939,7 @@ private fun VaultListItemRow(
     item: VaultMediaItem,
     loadThumbnail: suspend (VaultMediaItem) -> ByteArray?,
     onClick: () -> Unit,
+    onRestoreClick: () -> Unit,
     onInfoClick: () -> Unit,
     onDeleteClick: () -> Unit
 ) {
@@ -983,6 +1037,27 @@ private fun VaultListItemRow(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
+                )
+                if (item.originalRelativePath.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = item.originalRelativePath,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.85f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            IconButton(
+                onClick = onRestoreClick,
+                modifier = Modifier.testTag("restore_item_${item.id}")
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Restore,
+                    contentDescription = stringResource(R.string.cd_restore_media),
+                    tint = MaterialTheme.colorScheme.primary
                 )
             }
 

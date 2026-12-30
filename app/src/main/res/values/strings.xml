@@ -45,6 +45,14 @@
     <string name="cd_play_pause">Play or pause video</string>
     <string name="cd_fullscreen">Toggle full screen</string>
     <string name="cd_delete_media">Delete media from vault</string>
+    <string name="cd_restore_media">Restore media to original location</string>
     <string name="cd_biometric">Unlock with biometrics</string>
     <string name="cd_backspace">Delete last digit</string>
+    <string name="restore">Restore</string>
+    <string name="restore_confirm_title">Restore to Original Path</string>
+    <string name="restore_target_path">Destination: %1$s</string>
+    <string name="restore_default_path_note">Original folder was not exposed at import time, so this file will restore to the default media folder.</string>
+    <string name="restore_verify_note">Every AES-256-GCM chunk and SHA-256 checksum are verified before publishing to storage.</string>
+    <string name="restore_remove_from_vault">Remove encrypted copy from vault after restore</string>
+    <string name="restore_in_progress">Decrypting and verifying integrity…</string>
 </resources>

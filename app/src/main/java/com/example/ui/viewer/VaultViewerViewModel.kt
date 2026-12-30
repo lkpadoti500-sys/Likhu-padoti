@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.example.data.security.MediaRestorer
 import com.example.data.security.VaultImageDecoder
 import com.example.domain.model.MediaType
 import com.example.domain.model.SortOption
@@ -18,14 +19,23 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+data class VaultViewerRestoreState(
+    val item: VaultMediaItem,
+    val isRestoring: Boolean = false,
+    val needsLegacyPermission: Boolean = false,
+    val lastRemoveFromVault: Boolean = true
+)
+
 data class VaultViewerUiState(
     val isLoading: Boolean = true,
     val items: List<VaultMediaItem> = emptyList(),
     val initialIndex: Int = 0,
     val itemToDelete: VaultMediaItem? = null,
+    val restoreState: VaultViewerRestoreState? = null,
     val detailsItem: VaultMediaItem? = null,
     val isVerifyingIntegrity: Boolean = false,
     val verificationMessage: String? = null,
+    val statusMessage: String? = null,
     val playbackSpeed: Float = 1.0f,
     val isFullScreen: Boolean = false,
     val showChrome: Boolean = true,
@@ -57,10 +67,6 @@ class VaultViewerViewModel(
         }
     }
 
-    /**
-     * Decrypts and decodes large photos safely with subsampling capped at 2560px max edge and
-     * zeros raw decrypted bytes in RAM immediately after decoding.
-     */
     suspend fun decodeEncryptedPhoto(item: VaultMediaItem): Bitmap? = withContext(Dispatchers.IO) {
         val rawBytes = repository.getDecryptedMediaBytes(item) ?: return@withContext null
         try {
@@ -126,6 +132,86 @@ class VaultViewerViewModel(
                 )
             }
         }
+    }
+
+    fun requestRestore(item: VaultMediaItem) {
+        _uiState.update { it.copy(restoreState = VaultViewerRestoreState(item = item)) }
+    }
+
+    fun dismissRestore() {
+        if (_uiState.value.restoreState?.isRestoring == true) return
+        _uiState.update { it.copy(restoreState = null) }
+    }
+
+    fun confirmRestore(removeFromVault: Boolean) {
+        val active = _uiState.value.restoreState ?: return
+        if (active.isRestoring) return
+        _uiState.update {
+            it.copy(
+                restoreState = active.copy(
+                    isRestoring = true,
+                    needsLegacyPermission = false,
+                    lastRemoveFromVault = removeFromVault
+                )
+            )
+        }
+        viewModelScope.launch {
+            when (val result = repository.restoreMedia(active.item, removeFromVault)) {
+                is MediaRestorer.RestoreResult.Success -> {
+                    _uiState.update { state ->
+                        val remaining = if (removeFromVault) {
+                            state.items.filterNot { it.id == active.item.id }
+                        } else state.items
+                        state.copy(
+                            restoreState = null,
+                            items = remaining,
+                            shouldClose = remaining.isEmpty(),
+                            statusMessage = "Restored ${result.restoredFileName} → ${result.restoredRelativePath}"
+                        )
+                    }
+                }
+
+                is MediaRestorer.RestoreResult.RequiresLegacyPermission -> {
+                    _uiState.update {
+                        it.copy(
+                            restoreState = active.copy(
+                                isRestoring = false,
+                                needsLegacyPermission = true,
+                                lastRemoveFromVault = removeFromVault
+                            )
+                        )
+                    }
+                }
+
+                is MediaRestorer.RestoreResult.Failure -> {
+                    _uiState.update {
+                        it.copy(
+                            restoreState = null,
+                            statusMessage = "Restore failed: ${result.message}"
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun onLegacyRestorePermissionResult(granted: Boolean) {
+        val active = _uiState.value.restoreState ?: return
+        if (!granted) {
+            _uiState.update {
+                it.copy(
+                    restoreState = null,
+                    statusMessage = "Storage permission required to restore on Android 9 and lower."
+                )
+            }
+            return
+        }
+        _uiState.update { it.copy(restoreState = active.copy(needsLegacyPermission = false)) }
+        confirmRestore(active.lastRemoveFromVault)
+    }
+
+    fun clearStatusMessage() {
+        _uiState.update { it.copy(statusMessage = null) }
     }
 
     fun requestDelete(item: VaultMediaItem) {

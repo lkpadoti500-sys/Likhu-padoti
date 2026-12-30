@@ -47,6 +47,11 @@ interface VaultRepository {
 
     suspend fun deleteMedia(item: VaultMediaItem): Result<Unit>
 
+    suspend fun restoreMedia(
+        item: VaultMediaItem,
+        removeFromVault: Boolean
+    ): com.example.data.security.MediaRestorer.RestoreResult
+
     suspend fun getDecryptedThumbnail(item: VaultMediaItem): ByteArray?
 
     suspend fun getDecryptedMediaBytes(item: VaultMediaItem): ByteArray?

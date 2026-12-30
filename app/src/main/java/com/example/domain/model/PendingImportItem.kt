@@ -18,5 +18,7 @@ data class PendingImportItem(
     val vaultMediaId: Long? = null,
     val integritySha256: String? = null,
     val originalDeleted: Boolean = false,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val originalRelativePath: String = "",
+    val originalVolumeName: String = ""
 )

@@ -18,5 +18,7 @@ data class VaultMediaItem(
     val integritySha256: String = "",
     val isVerified: Boolean = true,
     val originalDeleted: Boolean = false,
-    val importStatus: String = ImportItemStatus.COMPLETED.name
+    val importStatus: String = ImportItemStatus.COMPLETED.name,
+    val originalRelativePath: String = "",
+    val originalVolumeName: String = ""
 )

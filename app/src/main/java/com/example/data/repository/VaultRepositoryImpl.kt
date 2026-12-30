@@ -7,12 +7,17 @@ import android.graphics.Matrix
 import android.media.ExifInterface
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Build
+import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import com.example.data.local.dao.VaultMediaDao
 import com.example.data.local.entity.VaultMediaEntity
 import com.example.data.security.InMemoryThumbnailCache
 import com.example.data.security.KeystoreCryptoManager
 import com.example.data.security.MediaFormatValidator
+import com.example.data.security.MediaRestorer
+import com.example.data.security.OriginalMediaDeleter
 import com.example.domain.model.ImportItemStatus
 import com.example.domain.model.MediaType
 import com.example.domain.model.PendingImportItem
@@ -40,6 +45,8 @@ class VaultRepositoryImpl(
     private val cryptoManager: KeystoreCryptoManager,
     private val thumbnailCache: InMemoryThumbnailCache
 ) : VaultRepository {
+
+    private val mediaRestorer = MediaRestorer(context, cryptoManager)
 
     private val mediaDir: File = File(context.filesDir, "vault_media").apply {
         mkdirs()
@@ -101,85 +108,107 @@ class VaultRepositoryImpl(
             coroutineScope {
                 uris.map { uri ->
                     async {
-                        var displayName = ""
-                        var sizeBytes = 0L
-                runCatching {
-                    resolver.query(
-                        uri,
-                        arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
-                        null,
-                        null,
-                        null
-                    )?.use { cursor ->
-                        if (cursor.moveToFirst()) {
-                            val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                            if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
-                                displayName = cursor.getString(nameIdx)
-                            }
-                            val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
-                            if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
-                                sizeBytes = cursor.getLong(sizeIdx).coerceAtLeast(0L)
-                            }
+                    val (resolvedName, resolvedSize) = queryDisplayNameAndSize(resolver, uri)
+                    var displayName = resolvedName
+                    var sizeBytes = resolvedSize
+
+                    val rawMime = runCatching { resolver.getType(uri) }.getOrNull()
+                    val validated = MediaFormatValidator.validate(rawMime, displayName)
+                        ?: return@async null
+
+                    // On Android 13–16, Photo Picker may mask DISPLAY_NAME to a numeric ID (e.g. 1000012345.mp4)
+                    // or leave it blank. Resolve canonical MediaStore / document metadata without extra permissions.
+                    if (displayName.isBlank() || isMaskedPickerDisplayName(displayName)) {
+                        val (canonicalName, canonicalSize) = queryCanonicalMediaStoreName(
+                            resolver = resolver,
+                            originalUri = uri,
+                            mediaType = validated.mediaType,
+                            mimeType = validated.normalizedMimeType
+                        )
+                        if (canonicalName.isNotBlank() && !isMaskedPickerDisplayName(canonicalName)) {
+                            displayName = canonicalName
+                        }
+                        if (sizeBytes <= 0L && canonicalSize > 0L) {
+                            sizeBytes = canonicalSize
                         }
                     }
-                }
 
-                val rawMime = runCatching { resolver.getType(uri) }.getOrNull()
-                val validated = MediaFormatValidator.validate(rawMime, displayName)
-                    ?: return@async null
-
-                if (displayName.isBlank()) {
-                    val ext = validated.normalizedMimeType.substringAfter('/', "bin")
-                    val prefix = if (validated.mediaType == MediaType.PHOTO) "IMG" else "VID"
-                    displayName = "${prefix}_${System.currentTimeMillis() % 100000}.$ext"
-                }
-
-                var durationMs = 0L
-                var width = 0
-                var height = 0
-
-                if (validated.mediaType == MediaType.VIDEO) {
-                    val retriever = MediaMetadataRetriever()
-                    try {
-                        retriever.setDataSource(context, uri)
-                        durationMs = retriever
-                            .extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                            ?.toLongOrNull() ?: 0L
-                        width = retriever
-                            .extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
-                            ?.toIntOrNull() ?: 0
-                        height = retriever
-                            .extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
-                            ?.toIntOrNull() ?: 0
-                    } catch (_: Throwable) {
-                    } finally {
-                        runCatching { retriever.release() }
-                    }
-                } else {
-                    try {
-                        resolver.openInputStream(uri)?.use { stream ->
-                            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                            BitmapFactory.decodeStream(stream, null, opts)
-                            width = opts.outWidth.coerceAtLeast(0)
-                            height = opts.outHeight.coerceAtLeast(0)
+                    if (displayName.isBlank() || isMaskedPickerDisplayName(displayName)) {
+                        val fromSegment = extractFilenameFromUri(uri)
+                        if (fromSegment.isNotBlank() && !isMaskedPickerDisplayName(fromSegment)) {
+                            displayName = fromSegment
                         }
-                    } catch (_: Throwable) {
                     }
-                }
 
-                PendingImportItem(
-                    uri = uri,
-                    displayName = sanitizeDisplayName(displayName),
-                    mimeType = validated.normalizedMimeType,
-                    mediaType = validated.mediaType,
-                    sizeBytes = sizeBytes,
-                    durationMs = durationMs,
-                    width = width,
-                    height = height,
-                    selected = true,
-                    status = ImportItemStatus.WAITING,
-                    progress = 0f
-                )
+                    var durationMs = 0L
+                    var width = 0
+                    var height = 0
+
+                    if (validated.mediaType == MediaType.VIDEO) {
+                        val retriever = MediaMetadataRetriever()
+                        try {
+                            retriever.setDataSource(context, uri)
+                            durationMs = retriever
+                                .extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                                ?.toLongOrNull() ?: 0L
+                            width = retriever
+                                .extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+                                ?.toIntOrNull() ?: 0
+                            height = retriever
+                                .extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+                                ?.toIntOrNull() ?: 0
+                            if (displayName.isBlank() || isMaskedPickerDisplayName(displayName)) {
+                                val metaTitle = retriever
+                                    .extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)
+                                    ?.trim()
+                                if (!metaTitle.isNullOrBlank() && !isMaskedPickerDisplayName(metaTitle)) {
+                                    val ext = extensionForMime(validated.normalizedMimeType)
+                                    displayName = if (metaTitle.contains('.')) metaTitle else "$metaTitle.$ext"
+                                }
+                            }
+                        } catch (_: Throwable) {
+                        } finally {
+                            runCatching { retriever.release() }
+                        }
+                    } else {
+                        try {
+                            resolver.openInputStream(uri)?.use { stream ->
+                                val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                                BitmapFactory.decodeStream(stream, null, opts)
+                                width = opts.outWidth.coerceAtLeast(0)
+                                height = opts.outHeight.coerceAtLeast(0)
+                            }
+                        } catch (_: Throwable) {
+                        }
+                    }
+
+                    if (displayName.isBlank()) {
+                        val ext = extensionForMime(validated.normalizedMimeType)
+                        val prefix = if (validated.mediaType == MediaType.PHOTO) "IMG" else "VID"
+                        displayName = "${prefix}_${System.currentTimeMillis() % 100000}.$ext"
+                    }
+
+                    val (originRelPath, originVolume) = queryOriginalStoragePath(
+                        resolver = resolver,
+                        originalUri = uri,
+                        mediaType = validated.mediaType
+                    )
+
+                    PendingImportItem(
+                        uri = uri,
+                        displayName = sanitizeDisplayName(displayName),
+                        mimeType = validated.normalizedMimeType,
+                        mediaType = validated.mediaType,
+                        sizeBytes = sizeBytes,
+                        durationMs = durationMs,
+                        width = width,
+                        height = height,
+                        selected = true,
+                        status = ImportItemStatus.WAITING,
+                        progress = 0f,
+                        originalRelativePath = originRelPath,
+                        originalVolumeName = originVolume
+                    )
                     }
                 }.awaitAll().filterNotNull()
             }
@@ -317,7 +346,9 @@ class VaultRepositoryImpl(
                 integritySha256 = verification.sha256Hex,
                 isVerified = true,
                 originalDeleted = false,
-                importStatus = ImportItemStatus.WAITING_DELETION_APPROVAL.name
+                importStatus = ImportItemStatus.WAITING_DELETION_APPROVAL.name,
+                originalRelativePath = item.originalRelativePath,
+                originalVolumeName = item.originalVolumeName
             )
             val newId = dao.insertAndVerify(entity)
             if (thumbBytes != null && thumbBytes.isNotEmpty() && thumbPath.isNotEmpty()) {
@@ -391,6 +422,17 @@ class VaultRepositoryImpl(
                 dao.deleteById(item.id)
             }
         }
+
+    override suspend fun restoreMedia(
+        item: VaultMediaItem,
+        removeFromVault: Boolean
+    ): MediaRestorer.RestoreResult {
+        val result = mediaRestorer.restoreToOriginalLocation(item, mediaDir)
+        if (result is MediaRestorer.RestoreResult.Success && removeFromVault) {
+            deleteMedia(item)
+        }
+        return result
+    }
 
     override suspend fun getDecryptedThumbnail(item: VaultMediaItem): ByteArray? =
         withContext(Dispatchers.IO) {
@@ -471,7 +513,7 @@ class VaultRepositoryImpl(
             File(thumbsDir, "${UUID.randomUUID()}.othumb")
         }
         runCatching {
-            cryptoManager.encryptBytesToFile(jpegBytes, thumbFile)
+            cryptoManager.encryptBytesToFile(jpegBytes, thumbFile, syncToDisk = false)
             dao.updateThumbPath(item.id, thumbFile.absolutePath)
         }
         return jpegBytes
@@ -535,6 +577,194 @@ class VaultRepositoryImpl(
     private fun sanitizeDisplayName(raw: String): String {
         val cleaned = raw.replace(Regex("[\\\\/:*?\"<>|\\r\\n]"), "_").trim()
         return cleaned.ifBlank { "media_${System.currentTimeMillis()}" }.take(120)
+    }
+
+    private fun queryDisplayNameAndSize(
+        resolver: android.content.ContentResolver,
+        uri: Uri
+    ): Pair<String, Long> {
+        var displayName = ""
+        var sizeBytes = 0L
+        runCatching {
+            resolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
+                        displayName = cursor.getString(nameIdx).orEmpty().trim()
+                    }
+                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                        sizeBytes = cursor.getLong(sizeIdx).coerceAtLeast(0L)
+                    }
+                }
+            }
+        }
+        return displayName to sizeBytes
+    }
+
+    private fun queryCanonicalMediaStoreName(
+        resolver: android.content.ContentResolver,
+        originalUri: Uri,
+        mediaType: MediaType,
+        mimeType: String
+    ): Pair<String, Long> {
+        val canonicalUri = OriginalMediaDeleter(context).resolveMediaStoreUri(originalUri, mediaType)
+            ?: return "" to 0L
+        if (canonicalUri == originalUri) return "" to 0L
+        var bestName = ""
+        var sizeBytes = 0L
+        runCatching {
+            resolver.query(
+                canonicalUri,
+                arrayOf(
+                    MediaStore.MediaColumns.DISPLAY_NAME,
+                    MediaStore.MediaColumns.TITLE,
+                    MediaStore.MediaColumns.SIZE
+                ),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val displayIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                    val titleIdx = cursor.getColumnIndex(MediaStore.MediaColumns.TITLE)
+                    val sizeIdx = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
+                    val rawDisplay = if (displayIdx >= 0 && !cursor.isNull(displayIdx)) {
+                        cursor.getString(displayIdx).orEmpty().trim()
+                    } else ""
+                    val rawTitle = if (titleIdx >= 0 && !cursor.isNull(titleIdx)) {
+                        cursor.getString(titleIdx).orEmpty().trim()
+                    } else ""
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                        sizeBytes = cursor.getLong(sizeIdx).coerceAtLeast(0L)
+                    }
+                    bestName = when {
+                        rawDisplay.isNotBlank() && !isMaskedPickerDisplayName(rawDisplay) -> rawDisplay
+                        rawTitle.isNotBlank() && !isMaskedPickerDisplayName(rawTitle) -> {
+                            val ext = extensionForMime(mimeType)
+                            if (rawTitle.contains('.')) rawTitle else "$rawTitle.$ext"
+                        }
+                        else -> ""
+                    }
+                }
+            }
+        }
+        return bestName to sizeBytes
+    }
+
+    private fun queryOriginalStoragePath(
+        resolver: android.content.ContentResolver,
+        originalUri: Uri,
+        mediaType: MediaType
+    ): Pair<String, String> {
+        var relPath = ""
+        var volumeName = ""
+
+        // 1. Parse DocumentsContract externalstorage URI:
+        //    content://com.android.providers.externalstorage.documents/document/primary%3AMovies%2FMyFolder%2Fclip.mp4
+        if (originalUri.authority == "com.android.providers.externalstorage.documents") {
+            val docId = runCatching { DocumentsContract.getDocumentId(originalUri) }.getOrNull()
+            if (!docId.isNullOrBlank() && docId.contains(':')) {
+                val vol = docId.substringBefore(':').lowercase()
+                val docPath = docId.substringAfter(':').replace('\\', '/')
+                val folder = docPath.substringBeforeLast('/', missingDelimiterValue = "")
+                if (folder.isNotBlank()) {
+                    relPath = MediaRestorer.normalizeRelativePath(folder)
+                    volumeName = if (vol == "primary") "external_primary" else vol
+                }
+            }
+        }
+
+        // 2. Query MediaStore metadata on canonical URI (and original URI fallback).
+        if (relPath.isBlank()) {
+            val canonicalUri = OriginalMediaDeleter(context).resolveMediaStoreUri(originalUri, mediaType)
+            val urisToCheck = listOfNotNull(canonicalUri, originalUri).distinct()
+            val projection = buildList {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    add(MediaStore.MediaColumns.RELATIVE_PATH)
+                    add(MediaStore.MediaColumns.VOLUME_NAME)
+                }
+                @Suppress("DEPRECATION")
+                add(MediaStore.MediaColumns.DATA)
+            }.toTypedArray()
+
+            for (candidate in urisToCheck) {
+                runCatching {
+                    resolver.query(candidate, projection, null, null, null)?.use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                val relIdx = cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+                                if (relIdx >= 0 && !cursor.isNull(relIdx)) {
+                                    relPath = MediaRestorer.normalizeRelativePath(
+                                        cursor.getString(relIdx).orEmpty()
+                                    )
+                                }
+                                val volIdx = cursor.getColumnIndex(MediaStore.MediaColumns.VOLUME_NAME)
+                                if (volIdx >= 0 && !cursor.isNull(volIdx)) {
+                                    volumeName = cursor.getString(volIdx).orEmpty().trim()
+                                }
+                            }
+                            if (relPath.isBlank()) {
+                                @Suppress("DEPRECATION")
+                                val dataIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DATA)
+                                if (dataIdx >= 0 && !cursor.isNull(dataIdx)) {
+                                    relPath = MediaRestorer.relativePathFromAbsolutePath(
+                                        cursor.getString(dataIdx).orEmpty()
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                if (relPath.isNotBlank()) break
+            }
+        }
+
+        return relPath to volumeName
+    }
+
+    private fun extractFilenameFromUri(uri: Uri): String {
+        val docId = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull()
+        if (!docId.isNullOrBlank()) {
+            val candidate = docId.substringAfterLast('/').substringAfterLast(':').trim()
+            if (candidate.contains('.') && !isMaskedPickerDisplayName(candidate)) return candidate
+        }
+        val segment = uri.lastPathSegment?.substringAfterLast('/')?.trim().orEmpty()
+        return if (segment.contains('.')) segment else ""
+    }
+
+    private fun isMaskedPickerDisplayName(name: String): Boolean {
+        val trimmed = name.trim()
+        if (trimmed.isBlank()) return true
+        val stem = trimmed.substringBeforeLast('.', missingDelimiterValue = trimmed).trim()
+        if (stem.isBlank()) return true
+        // Android 13–16 Photo Picker replaces real filenames with numeric MediaStore row IDs.
+        if (stem.all { it.isDigit() }) return true
+        return false
+    }
+
+    private fun extensionForMime(mimeType: String): String = when (mimeType.lowercase()) {
+        "image/jpeg", "image/jpg" -> "jpg"
+        "image/png" -> "png"
+        "image/webp" -> "webp"
+        "image/heic" -> "heic"
+        "image/heif" -> "heif"
+        "image/gif" -> "gif"
+        "video/mp4" -> "mp4"
+        "video/x-matroska" -> "mkv"
+        "video/x-msvideo" -> "avi"
+        "video/quicktime" -> "mov"
+        "video/webm" -> "webm"
+        "video/3gpp" -> "3gp"
+        "video/mp2t" -> "ts"
+        "video/x-ms-wmv" -> "wmv"
+        else -> mimeType.substringAfter('/', "bin").removePrefix("x-").take(8)
     }
 
     private fun generateThumbnailBytes(uri: Uri, mediaType: MediaType): ByteArray? {

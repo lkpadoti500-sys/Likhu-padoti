@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Restore
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ErrorOutline
@@ -50,6 +51,7 @@ fun MediaDetailsSheet(
     isVerifying: Boolean = false,
     verificationResultText: String? = null,
     onVerifyIntegrity: (() -> Unit)? = null,
+    onRestore: (() -> Unit)? = null,
     onDelete: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
@@ -111,6 +113,10 @@ fun MediaDetailsSheet(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     DetailRow("Original Name", item.displayName)
+                    val displayPath = item.originalRelativePath.ifBlank {
+                        com.example.data.security.MediaRestorer.defaultRelativePathFor(item.mediaType)
+                    }
+                    DetailRow("Restore Path", displayPath)
                     DetailRow("Type", "${if (item.mediaType == MediaType.VIDEO) "Video" else "Photo"} · ${item.mimeType}")
                     DetailRow("File Size", VaultFormatters.formatBytes(item.sizeBytes))
                     val res = VaultFormatters.formatResolution(item.width, item.height)
@@ -190,6 +196,32 @@ fun MediaDetailsSheet(
                             }
                         )
                     }
+                }
+            }
+
+            if (onRestore != null) {
+                Button(
+                    onClick = {
+                        onDismiss()
+                        onRestore()
+                    },
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.primary,
+                        contentColor = MaterialTheme.colorScheme.onPrimary
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("details_restore_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Restore,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Restore to Original Location")
                 }
             }
 

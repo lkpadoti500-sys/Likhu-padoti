@@ -4,7 +4,6 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import java.io.BufferedInputStream
-import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.DataInputStream
@@ -20,6 +19,11 @@ import java.security.KeyStoreException
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.UnrecoverableKeyException
+import java.util.ArrayDeque
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -41,25 +45,15 @@ class VaultKeyInvalidatedException(
  * authenticated chunked envelope container format (.ovault) capable of handling files larger than
  * 4 GB without loading entire files into RAM.
  *
- * Format Version 2 (default — high-speed envelope encryption):
+ * Format Version 2 (default — high-speed parallel envelope encryption):
  *   - Hardware-backed Android Keystore AES-256-GCM Master Key (KEK) never leaves TEE/Keystore.
  *   - A fresh random 256-bit Data Encryption Key (DEK) is generated per file and wrapped ONCE by
  *     the hardware KEK (1 Keystore IPC call per file instead of hundreds/thousands per video).
- *   - All video/photo chunks are encrypted/authenticated with native BoringSSL AES-256-GCM using
- *     the per-file DEK, unique random 12-byte IVs, and 4-byte chunk index AAD.
- *
- * Binary header v2 (88 bytes, big-endian):
- *   - Magic: 4 bytes ("OVLT")
- *   - Format version: 4 bytes (2)
- *   - Adaptive chunk plaintext size: 4 bytes (64 KB / 256 KB / 1 MB)
- *   - Total plaintext length: 8 bytes (Long — supports multi-GB / TB files)
- *   - Total chunk count: 4 bytes (Int)
- *   - Wrapped DEK IV: 12 bytes
- *   - Wrapped DEK length: 4 bytes (48 = 32-byte key + 16-byte GCM tag)
- *   - Wrapped DEK bytes: 48 bytes
- *
- * Binary header v1 (24 bytes, big-endian — read/verify/decrypt backward compatibility):
- *   - Magic ("OVLT"), version (1), chunkSize, plaintextLength (Long), chunkCount (Int)
+ *   - Large files (>= 4 MB) stream through a bounded multi-core AES-256-GCM worker pool
+ *     (<= 24 MB RAM cap regardless of video size) with deterministic unique per-chunk nonces
+ *     (random 8-byte file salt || 4-byte chunk counter, NIST SP 800-38D §8.2.1), direct
+ *     FileChannel bulk writes, and overlapped SHA-256 hashing.
+ *   - Legacy v1 files (24-byte header, direct KEK per chunk) remain 100% readable & verifiable.
  */
 class KeystoreCryptoManager {
 
@@ -69,6 +63,7 @@ class KeystoreCryptoManager {
         const val ALGORITHM_LABEL = "AES-256-GCM"
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
         private const val GCM_IV_LENGTH = 12
+        private const val NONCE_PREFIX_BYTES = 8
         private const val GCM_TAG_BITS = 128
         private const val GCM_TAG_BYTES = GCM_TAG_BITS / 8
 
@@ -92,7 +87,8 @@ class KeystoreCryptoManager {
             FORMAT_VERSION_V2.toByte()
         )
         private const val CHUNK_OVERHEAD = GCM_IV_LENGTH + GCM_TAG_BYTES
-        private const val MAX_IO_BUFFER = 2 * 1024 * 1024 // 2 MB buffered sequential I/O
+        private const val MAX_IO_BUFFER = 4 * 1024 * 1024 // 4 MB sequential buffered I/O
+        private const val PARALLEL_THRESHOLD_BYTES = 4L * 1024L * 1024L // >= 4 MB uses worker pool
 
         // Adaptive chunk sizing to balance throughput, RAM footprint, and ExoPlayer seek latency
         const val CHUNK_SMALL = 64 * 1024       // < 2 MB
@@ -106,14 +102,22 @@ class KeystoreCryptoManager {
         }
 
         private fun ioBufferFor(chunkSize: Int): Int =
-            maxOf(chunkSize, if (chunkSize >= CHUNK_LARGE) MAX_IO_BUFFER else chunkSize * 2)
+            maxOf(chunkSize, if (chunkSize >= CHUNK_LARGE) MAX_IO_BUFFER else chunkSize * 4)
                 .coerceAtMost(MAX_IO_BUFFER)
 
-        private fun writeIntBigEndian(target: ByteArray, value: Int) {
-            target[0] = (value ushr 24).toByte()
-            target[1] = (value ushr 16).toByte()
-            target[2] = (value ushr 8).toByte()
-            target[3] = value.toByte()
+        private fun workerCount(): Int =
+            Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+
+        private fun writeIntBigEndian(target: ByteArray, offset: Int, value: Int) {
+            target[offset] = (value ushr 24).toByte()
+            target[offset + 1] = (value ushr 16).toByte()
+            target[offset + 2] = (value ushr 8).toByte()
+            target[offset + 3] = value.toByte()
+        }
+
+        private fun buildChunkIv(prefix: ByteArray, chunkIndex: Int, outIv: ByteArray) {
+            System.arraycopy(prefix, 0, outIv, 0, NONCE_PREFIX_BYTES)
+            writeIntBigEndian(outIv, NONCE_PREFIX_BYTES, chunkIndex)
         }
     }
 
@@ -175,6 +179,41 @@ class KeystoreCryptoManager {
         val sha256Hex: String
     )
 
+    private class EncryptSlot(chunkSize: Int) {
+        val plain = ByteArray(chunkSize)
+        val frame = ByteArray(GCM_IV_LENGTH + chunkSize + GCM_TAG_BYTES)
+        val frameBuf: ByteBuffer = ByteBuffer.wrap(frame)
+        fun clear() {
+            plain.fill(0)
+            frame.fill(0)
+        }
+    }
+
+    private class VerifySlot(chunkSize: Int) {
+        val iv = ByteArray(GCM_IV_LENGTH)
+        val cipher = ByteArray(chunkSize + GCM_TAG_BYTES)
+        val plain = ByteArray(chunkSize)
+        fun clear() {
+            iv.fill(0)
+            cipher.fill(0)
+            plain.fill(0)
+        }
+    }
+
+    private class PendingEncryptChunk(
+        val slot: EncryptSlot,
+        val chunkIndex: Int,
+        val plainLen: Int,
+        val encryptFuture: Future<Int>,
+        val hashFuture: Future<Unit>
+    )
+
+    private class PendingVerifyChunk(
+        val slot: VerifySlot,
+        val plainLen: Int,
+        val decryptFuture: Future<Int>
+    )
+
     /**
      * Reusable authenticated chunk decryption session. For v2 envelope containers, the per-file
      * DEK is unwrapped from Android Keystore ONCE on creation, eliminating per-chunk TEE IPC
@@ -226,18 +265,13 @@ class KeystoreCryptoManager {
                     e
                 )
             }
-            writeIntBigEndian(aadBuffer, chunkIndex)
+            writeIntBigEndian(aadBuffer, 0, chunkIndex)
             cipher.updateAAD(aadBuffer)
             val output = ByteArray(plainLen)
             cipher.doFinal(cipherBuffer, 0, cipherLen, output, 0)
             output
         }
 
-        /**
-         * Decrypts [chunkIndex] directly into [target] (must have length >= chunk plaintext size)
-         * to avoid per-chunk allocations during sequential streaming (e.g. external playback).
-         * Returns the number of plaintext bytes written into [target].
-         */
         fun decryptChunkInto(chunkIndex: Int, target: ByteArray): Int = synchronized(lock) {
             check(!closed) { "DecryptSession is closed" }
             require(chunkIndex in 0 until header.chunkCount) { "Chunk index out of bounds: $chunkIndex" }
@@ -272,7 +306,7 @@ class KeystoreCryptoManager {
                     e
                 )
             }
-            writeIntBigEndian(aadBuffer, chunkIndex)
+            writeIntBigEndian(aadBuffer, 0, chunkIndex)
             cipher.updateAAD(aadBuffer)
             cipher.doFinal(cipherBuffer, 0, cipherLen, target, 0)
         }
@@ -334,10 +368,6 @@ class KeystoreCryptoManager {
         }.getOrDefault(false)
     }
 
-    /**
-     * Permanently destroys the hardware-backed master encryption key inside Android Keystore.
-     * Used exclusively during an explicitly confirmed Vault Reset (cryptographic erasure).
-     */
     fun destroyMasterKey() {
         runCatching {
             val keyStore = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
@@ -421,12 +451,6 @@ class KeystoreCryptoManager {
         }
     }
 
-    /**
-     * Streams plaintext from [inputStream] into an OVLT v2 envelope container using adaptive
-     * buffered AES-256-GCM chunks, computes SHA-256 of the plaintext on the fly, patches the
-     * header via positional `FileChannel.write`, executes a single optional fsync, and atomically
-     * moves the file into place.
-     */
     fun encryptStreamToFile(
         inputStream: InputStream,
         destFile: File,
@@ -462,11 +486,14 @@ class KeystoreCryptoManager {
 
         val secureRandom = SecureRandom()
         val rawDek = ByteArray(DEK_BYTES)
+        val noncePrefix = ByteArray(NONCE_PREFIX_BYTES)
         secureRandom.nextBytes(rawDek)
+        secureRandom.nextBytes(noncePrefix)
         val (wrappedDekIv, wrappedDek) = try {
             wrapDek(secretKey, rawDek)
         } catch (t: Throwable) {
             rawDek.fill(0)
+            noncePrefix.fill(0)
             throw t
         }
         val dekKey = try {
@@ -475,8 +502,68 @@ class KeystoreCryptoManager {
             rawDek.fill(0)
         }
 
+        val useParallel = expectedSizeBytes >= PARALLEL_THRESHOLD_BYTES || expectedSizeBytes <= 0L && chunkSize >= CHUNK_MEDIUM
+        return try {
+            if (useParallel) {
+                encryptParallelPipeline(
+                    inputStream = inputStream,
+                    tempFile = tempFile,
+                    destFile = destFile,
+                    dekKey = dekKey,
+                    noncePrefix = noncePrefix,
+                    wrappedDekIv = wrappedDekIv,
+                    wrappedDek = wrappedDek,
+                    chunkSize = chunkSize,
+                    ioBufSize = ioBufSize,
+                    expectedSizeBytes = expectedSizeBytes,
+                    syncToDisk = syncToDisk,
+                    isCancelled = isCancelled,
+                    onBytesProcessed = onBytesProcessed
+                )
+            } else {
+                encryptSingleThread(
+                    inputStream = inputStream,
+                    tempFile = tempFile,
+                    destFile = destFile,
+                    dekKey = dekKey,
+                    noncePrefix = noncePrefix,
+                    wrappedDekIv = wrappedDekIv,
+                    wrappedDek = wrappedDek,
+                    chunkSize = chunkSize,
+                    ioBufSize = ioBufSize,
+                    expectedSizeBytes = expectedSizeBytes,
+                    syncToDisk = syncToDisk,
+                    isCancelled = isCancelled,
+                    onBytesProcessed = onBytesProcessed
+                )
+            }
+        } catch (t: Throwable) {
+            if (tempFile.exists()) tempFile.delete()
+            if (destFile.exists()) destFile.delete()
+            throw t
+        } finally {
+            noncePrefix.fill(0)
+        }
+    }
+
+    private fun encryptSingleThread(
+        inputStream: InputStream,
+        tempFile: File,
+        destFile: File,
+        dekKey: SecretKey,
+        noncePrefix: ByteArray,
+        wrappedDekIv: ByteArray,
+        wrappedDek: ByteArray,
+        chunkSize: Int,
+        ioBufSize: Int,
+        expectedSizeBytes: Long,
+        syncToDisk: Boolean,
+        isCancelled: () -> Boolean,
+        onBytesProcessed: (bytesWritten: Long, totalExpected: Long) -> Unit
+    ): EncryptionOutcome {
         val plainBuffer = ByteArray(chunkSize)
-        val cipherBuffer = ByteArray(chunkSize + GCM_TAG_BYTES)
+        val frameBuffer = ByteArray(GCM_IV_LENGTH + chunkSize + GCM_TAG_BYTES)
+        val frameByteBuf = ByteBuffer.wrap(frameBuffer)
         val ivBuffer = ByteArray(GCM_IV_LENGTH)
         val aadBuffer = ByteArray(4)
         val digest = MessageDigest.getInstance("SHA-256")
@@ -487,100 +574,229 @@ class KeystoreCryptoManager {
         try {
             BufferedInputStream(inputStream, ioBufSize).use { bufferedIn ->
                 FileOutputStream(tempFile).use { fos ->
-                    BufferedOutputStream(fos, ioBufSize).use { bufferedOut ->
-                        // Reserve 88-byte v2 header; patched via FileChannel before single fsync.
-                        bufferedOut.write(ByteArray(V2_HEADER_SIZE))
+                    val channel = fos.channel
+                    // Reserve 88-byte v2 header; patched via positional FileChannel write.
+                    val reservedHeader = ByteBuffer.allocate(V2_HEADER_SIZE)
+                    while (reservedHeader.hasRemaining()) channel.write(reservedHeader)
 
-                        while (true) {
-                            if (isCancelled()) {
-                                throw CancellationException("Encryption cancelled")
-                            }
+                    while (true) {
+                        if (isCancelled()) throw CancellationException("Encryption cancelled")
+                        val bytesRead = readChunkFully(bufferedIn, plainBuffer)
+                        if (bytesRead <= 0) break
 
-                            val bytesRead = readChunkFully(bufferedIn, plainBuffer)
-                            if (bytesRead <= 0) break
+                        digest.update(plainBuffer, 0, bytesRead)
 
-                            digest.update(plainBuffer, 0, bytesRead)
+                        buildChunkIv(noncePrefix, chunkIndex, ivBuffer)
+                        System.arraycopy(ivBuffer, 0, frameBuffer, 0, GCM_IV_LENGTH)
+                        cipher.init(
+                            Cipher.ENCRYPT_MODE,
+                            dekKey,
+                            GCMParameterSpec(GCM_TAG_BITS, ivBuffer)
+                        )
+                        writeIntBigEndian(aadBuffer, 0, chunkIndex)
+                        cipher.updateAAD(aadBuffer)
+                        val cipherLen = cipher.doFinal(plainBuffer, 0, bytesRead, frameBuffer, GCM_IV_LENGTH)
 
-                            secureRandom.nextBytes(ivBuffer)
-                            cipher.init(
-                                Cipher.ENCRYPT_MODE,
-                                dekKey,
-                                GCMParameterSpec(GCM_TAG_BITS, ivBuffer)
-                            )
-                            writeIntBigEndian(aadBuffer, chunkIndex)
-                            cipher.updateAAD(aadBuffer)
+                        frameByteBuf.clear()
+                        frameByteBuf.limit(GCM_IV_LENGTH + cipherLen)
+                        while (frameByteBuf.hasRemaining()) channel.write(frameByteBuf)
 
-                            val cipherLen = cipher.doFinal(plainBuffer, 0, bytesRead, cipherBuffer, 0)
-                            bufferedOut.write(ivBuffer, 0, GCM_IV_LENGTH)
-                            bufferedOut.write(cipherBuffer, 0, cipherLen)
-
-                            totalPlaintext += bytesRead.toLong()
-                            chunkIndex++
-                            onBytesProcessed(totalPlaintext, expectedSizeBytes)
-                        }
-                        bufferedOut.flush()
-
-                        if (totalPlaintext <= 0L || chunkIndex <= 0) {
-                            throw IllegalStateException("Source media stream was empty")
-                        }
-
-                        // Patch final v2 header in-place via positional FileChannel write (no reopen).
-                        val headerBuf = ByteBuffer.allocate(V2_HEADER_SIZE).apply {
-                            put(MAGIC)
-                            putInt(FORMAT_VERSION_V2)
-                            putInt(chunkSize)
-                            putLong(totalPlaintext)
-                            putInt(chunkIndex)
-                            put(wrappedDekIv)
-                            putInt(wrappedDek.size)
-                            put(wrappedDek)
-                            flip()
-                        }
-                        val channel = fos.channel
-                        while (headerBuf.hasRemaining()) {
-                            channel.write(headerBuf, headerBuf.position().toLong())
-                        }
-
-                        // Single fsync BEFORE BufferedOutputStream.close() cascades and closes fos.
-                        if (syncToDisk) {
-                            fos.fd.sync()
-                        }
+                        totalPlaintext += bytesRead.toLong()
+                        chunkIndex++
+                        onBytesProcessed(totalPlaintext, expectedSizeBytes)
                     }
+
+                    if (totalPlaintext <= 0L || chunkIndex <= 0) {
+                        throw IllegalStateException("Source media stream was empty")
+                    }
+
+                    writeV2Header(channel, chunkSize, totalPlaintext, chunkIndex, wrappedDekIv, wrappedDek)
+                    if (syncToDisk) fos.fd.sync()
                 }
             }
-
-            if (destFile.exists()) destFile.delete()
-            if (!tempFile.renameTo(destFile)) {
-                tempFile.copyTo(destFile, overwrite = true)
-                tempFile.delete()
-            }
-
-            val shaHex = digest.digest().toHexString()
-            return EncryptionOutcome(
-                plaintextBytes = totalPlaintext,
-                encryptedFileBytes = destFile.length(),
-                chunkSize = chunkSize,
-                chunkCount = chunkIndex,
-                plaintextSha256Hex = shaHex,
-                formatVersion = FORMAT_VERSION_V2
+            return finalizeEncryptedFile(
+                tempFile, destFile, totalPlaintext, chunkSize, chunkIndex, digest.digest().toHexString()
             )
-        } catch (t: Throwable) {
-            if (tempFile.exists()) tempFile.delete()
-            if (destFile.exists()) destFile.delete()
-            throw t
         } finally {
             plainBuffer.fill(0)
-            cipherBuffer.fill(0)
+            frameBuffer.fill(0)
             ivBuffer.fill(0)
             aadBuffer.fill(0)
         }
     }
 
     /**
-     * Full sequential streaming integrity verification: reads every encrypted chunk from disk
-     * in a single buffered pass, unwraps the v2 DEK ONCE from Android Keystore (or uses the KEK
-     * directly for legacy v1 files), authenticates every AES-256-GCM tag and AAD index, confirms
-     * exact file length, and verifies the recomputed plaintext SHA-256 matches [expectedSha256Hex].
+     * Bounded multi-core encryption pipeline: overlaps stream reading, ordered SHA-256 hashing,
+     * parallel AES-256-GCM encryption across 2–4 worker threads, and direct FileChannel writes.
+     * Memory stays strictly bounded to `(workerCount + 2)` chunk slots (<= ~12 MB for 1 MB chunks).
+     */
+    private fun encryptParallelPipeline(
+        inputStream: InputStream,
+        tempFile: File,
+        destFile: File,
+        dekKey: SecretKey,
+        noncePrefix: ByteArray,
+        wrappedDekIv: ByteArray,
+        wrappedDek: ByteArray,
+        chunkSize: Int,
+        ioBufSize: Int,
+        expectedSizeBytes: Long,
+        syncToDisk: Boolean,
+        isCancelled: () -> Boolean,
+        onBytesProcessed: (bytesWritten: Long, totalExpected: Long) -> Unit
+    ): EncryptionOutcome {
+        val workers = workerCount()
+        val poolSize = workers + 2
+        val freeSlots = ArrayBlockingQueue<EncryptSlot>(poolSize)
+        val allSlots = ArrayList<EncryptSlot>(poolSize)
+        repeat(poolSize) {
+            val slot = EncryptSlot(chunkSize)
+            allSlots.add(slot)
+            freeSlots.put(slot)
+        }
+
+        val workerCipher = ThreadLocal.withInitial { Cipher.getInstance(TRANSFORMATION) }
+        val workerIv = ThreadLocal.withInitial { ByteArray(GCM_IV_LENGTH) }
+        val workerAad = ThreadLocal.withInitial { ByteArray(4) }
+        val encryptExecutor = Executors.newFixedThreadPool(workers)
+        val hashExecutor = Executors.newSingleThreadExecutor()
+        val digest = MessageDigest.getInstance("SHA-256")
+        val inFlight = ArrayDeque<PendingEncryptChunk>(poolSize)
+        var totalPlaintext = 0L
+        var chunkIndex = 0
+
+        try {
+            BufferedInputStream(inputStream, ioBufSize).use { bufferedIn ->
+                FileOutputStream(tempFile).use { fos ->
+                    val channel = fos.channel
+                    val reservedHeader = ByteBuffer.allocate(V2_HEADER_SIZE)
+                    while (reservedHeader.hasRemaining()) channel.write(reservedHeader)
+
+                    fun drainOne() {
+                        val pending = inFlight.removeFirst()
+                        val frameLen = unwrapFuture { pending.encryptFuture.get() }
+                        unwrapFuture { pending.hashFuture.get() }
+                        val buf = pending.slot.frameBuf
+                        buf.clear()
+                        buf.limit(frameLen)
+                        while (buf.hasRemaining()) channel.write(buf)
+                        totalPlaintext += pending.plainLen.toLong()
+                        freeSlots.put(pending.slot)
+                        onBytesProcessed(totalPlaintext, expectedSizeBytes)
+                    }
+
+                    while (true) {
+                        if (isCancelled()) throw CancellationException("Encryption cancelled")
+                        if (inFlight.size >= poolSize) {
+                            drainOne()
+                        }
+                        val slot = freeSlots.take()
+                        val bytesRead = readChunkFully(bufferedIn, slot.plain)
+                        if (bytesRead <= 0) {
+                            freeSlots.put(slot)
+                            break
+                        }
+
+                        val currentIndex = chunkIndex++
+                        val hashFuture = hashExecutor.submit<Unit> {
+                            digest.update(slot.plain, 0, bytesRead)
+                        }
+                        val encryptFuture = encryptExecutor.submit<Int> {
+                            val cipher = workerCipher.get()!!
+                            val iv = workerIv.get()!!
+                            val aad = workerAad.get()!!
+                            buildChunkIv(noncePrefix, currentIndex, iv)
+                            System.arraycopy(iv, 0, slot.frame, 0, GCM_IV_LENGTH)
+                            cipher.init(
+                                Cipher.ENCRYPT_MODE,
+                                dekKey,
+                                GCMParameterSpec(GCM_TAG_BITS, iv)
+                            )
+                            writeIntBigEndian(aad, 0, currentIndex)
+                            cipher.updateAAD(aad)
+                            val cipherLen = cipher.doFinal(slot.plain, 0, bytesRead, slot.frame, GCM_IV_LENGTH)
+                            GCM_IV_LENGTH + cipherLen
+                        }
+                        inFlight.addLast(
+                            PendingEncryptChunk(slot, currentIndex, bytesRead, encryptFuture, hashFuture)
+                        )
+                    }
+
+                    while (inFlight.isNotEmpty()) {
+                        if (isCancelled()) throw CancellationException("Encryption cancelled")
+                        drainOne()
+                    }
+
+                    if (totalPlaintext <= 0L || chunkIndex <= 0) {
+                        throw IllegalStateException("Source media stream was empty")
+                    }
+
+                    writeV2Header(channel, chunkSize, totalPlaintext, chunkIndex, wrappedDekIv, wrappedDek)
+                    if (syncToDisk) fos.fd.sync()
+                }
+            }
+            return finalizeEncryptedFile(
+                tempFile, destFile, totalPlaintext, chunkSize, chunkIndex, digest.digest().toHexString()
+            )
+        } finally {
+            encryptExecutor.shutdownNow()
+            hashExecutor.shutdownNow()
+            allSlots.forEach { it.clear() }
+        }
+    }
+
+    private fun writeV2Header(
+        channel: java.nio.channels.FileChannel,
+        chunkSize: Int,
+        totalPlaintext: Long,
+        chunkCount: Int,
+        wrappedDekIv: ByteArray,
+        wrappedDek: ByteArray
+    ) {
+        val headerBuf = ByteBuffer.allocate(V2_HEADER_SIZE).apply {
+            put(MAGIC)
+            putInt(FORMAT_VERSION_V2)
+            putInt(chunkSize)
+            putLong(totalPlaintext)
+            putInt(chunkCount)
+            put(wrappedDekIv)
+            putInt(wrappedDek.size)
+            put(wrappedDek)
+            flip()
+        }
+        while (headerBuf.hasRemaining()) {
+            channel.write(headerBuf, headerBuf.position().toLong())
+        }
+    }
+
+    private fun finalizeEncryptedFile(
+        tempFile: File,
+        destFile: File,
+        totalPlaintext: Long,
+        chunkSize: Int,
+        chunkIndex: Int,
+        shaHex: String
+    ): EncryptionOutcome {
+        if (destFile.exists()) destFile.delete()
+        if (!tempFile.renameTo(destFile)) {
+            tempFile.copyTo(destFile, overwrite = true)
+            tempFile.delete()
+        }
+        return EncryptionOutcome(
+            plaintextBytes = totalPlaintext,
+            encryptedFileBytes = destFile.length(),
+            chunkSize = chunkSize,
+            chunkCount = chunkIndex,
+            plaintextSha256Hex = shaHex,
+            formatVersion = FORMAT_VERSION_V2
+        )
+    }
+
+    /**
+     * Full integrity verification: reads every encrypted chunk sequentially from disk, unwraps the
+     * v2 DEK ONCE from Android Keystore (or uses the KEK directly for legacy v1 files),
+     * authenticates every AES-256-GCM tag and AAD index (in parallel for large files >= 4 MB),
+     * confirms exact file length, and verifies recomputed plaintext SHA-256 matches [expectedSha256Hex].
      */
     fun verifyEncryptedFile(
         file: File,
@@ -628,47 +844,113 @@ class KeystoreCryptoManager {
                 "Encrypted file size mismatch (expected $expectedFileBytes, got $fileLength)"
             }
 
-            // Unwrap v2 DEK once via Keystore; legacy v1 files verify chunks directly with KEK.
             val contentKey = unwrapDek(secretKey, header)
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            val ivBuffer = ByteArray(GCM_IV_LENGTH)
-            val aadBuffer = ByteArray(4)
-            val cipherBuffer = ByteArray(header.chunkSize + GCM_TAG_BYTES)
-            val plainBuffer = ByteArray(header.chunkSize)
+            val useParallel = header.chunkCount >= 4 && header.plaintextLength >= PARALLEL_THRESHOLD_BYTES
 
-            try {
-                for (i in 0 until header.chunkCount) {
-                    if (isCancelled()) {
-                        throw CancellationException("Verification cancelled")
-                    }
-                    val expectedPlainLen = if (i == header.chunkCount - 1) {
-                        (header.plaintextLength - i.toLong() * header.chunkSize.toLong()).toInt()
-                    } else {
-                        header.chunkSize
-                    }
-                    require(expectedPlainLen > 0) { "Invalid chunk plaintext length: $expectedPlainLen" }
-                    val cipherLen = expectedPlainLen + GCM_TAG_BYTES
-
-                    dis.readFully(ivBuffer, 0, GCM_IV_LENGTH)
-                    dis.readFully(cipherBuffer, 0, cipherLen)
-
-                    cipher.init(
-                        Cipher.DECRYPT_MODE,
-                        contentKey,
-                        GCMParameterSpec(GCM_TAG_BITS, ivBuffer)
-                    )
-                    writeIntBigEndian(aadBuffer, i)
-                    cipher.updateAAD(aadBuffer)
-                    val decodedLen = cipher.doFinal(cipherBuffer, 0, cipherLen, plainBuffer, 0)
-                    digest.update(plainBuffer, 0, decodedLen)
-                    totalVerified += decodedLen.toLong()
-                    onBytesVerified(totalVerified, header.plaintextLength)
+            if (useParallel) {
+                val workers = workerCount()
+                val poolSize = workers + 2
+                val freeSlots = ArrayBlockingQueue<VerifySlot>(poolSize)
+                val allSlots = ArrayList<VerifySlot>(poolSize)
+                repeat(poolSize) {
+                    val slot = VerifySlot(header.chunkSize)
+                    allSlots.add(slot)
+                    freeSlots.put(slot)
                 }
-            } finally {
-                ivBuffer.fill(0)
-                aadBuffer.fill(0)
-                cipherBuffer.fill(0)
-                plainBuffer.fill(0)
+                val workerCipher = ThreadLocal.withInitial { Cipher.getInstance(TRANSFORMATION) }
+                val workerAad = ThreadLocal.withInitial { ByteArray(4) }
+                val executor = Executors.newFixedThreadPool(workers)
+                val inFlight = ArrayDeque<PendingVerifyChunk>(poolSize)
+
+                try {
+                    fun drainOne() {
+                        val pending = inFlight.removeFirst()
+                        val decodedLen = unwrapFuture { pending.decryptFuture.get() }
+                        digest.update(pending.slot.plain, 0, decodedLen)
+                        totalVerified += decodedLen.toLong()
+                        freeSlots.put(pending.slot)
+                        onBytesVerified(totalVerified, header.plaintextLength)
+                    }
+
+                    for (i in 0 until header.chunkCount) {
+                        if (isCancelled()) throw CancellationException("Verification cancelled")
+                        if (inFlight.size >= poolSize) drainOne()
+
+                        val expectedPlainLen = if (i == header.chunkCount - 1) {
+                            (header.plaintextLength - i.toLong() * header.chunkSize.toLong()).toInt()
+                        } else {
+                            header.chunkSize
+                        }
+                        require(expectedPlainLen > 0) { "Invalid chunk plaintext length: $expectedPlainLen" }
+                        val cipherLen = expectedPlainLen + GCM_TAG_BYTES
+
+                        val slot = freeSlots.take()
+                        dis.readFully(slot.iv, 0, GCM_IV_LENGTH)
+                        dis.readFully(slot.cipher, 0, cipherLen)
+
+                        val idx = i
+                        val future = executor.submit<Int> {
+                            val cipher = workerCipher.get()!!
+                            val aad = workerAad.get()!!
+                            cipher.init(
+                                Cipher.DECRYPT_MODE,
+                                contentKey,
+                                GCMParameterSpec(GCM_TAG_BITS, slot.iv)
+                            )
+                            writeIntBigEndian(aad, 0, idx)
+                            cipher.updateAAD(aad)
+                            cipher.doFinal(slot.cipher, 0, cipherLen, slot.plain, 0)
+                        }
+                        inFlight.addLast(PendingVerifyChunk(slot, expectedPlainLen, future))
+                    }
+
+                    while (inFlight.isNotEmpty()) {
+                        if (isCancelled()) throw CancellationException("Verification cancelled")
+                        drainOne()
+                    }
+                } finally {
+                    executor.shutdownNow()
+                    allSlots.forEach { it.clear() }
+                }
+            } else {
+                val cipher = Cipher.getInstance(TRANSFORMATION)
+                val ivBuffer = ByteArray(GCM_IV_LENGTH)
+                val aadBuffer = ByteArray(4)
+                val cipherBuffer = ByteArray(header.chunkSize + GCM_TAG_BYTES)
+                val plainBuffer = ByteArray(header.chunkSize)
+
+                try {
+                    for (i in 0 until header.chunkCount) {
+                        if (isCancelled()) throw CancellationException("Verification cancelled")
+                        val expectedPlainLen = if (i == header.chunkCount - 1) {
+                            (header.plaintextLength - i.toLong() * header.chunkSize.toLong()).toInt()
+                        } else {
+                            header.chunkSize
+                        }
+                        require(expectedPlainLen > 0) { "Invalid chunk plaintext length: $expectedPlainLen" }
+                        val cipherLen = expectedPlainLen + GCM_TAG_BYTES
+
+                        dis.readFully(ivBuffer, 0, GCM_IV_LENGTH)
+                        dis.readFully(cipherBuffer, 0, cipherLen)
+
+                        cipher.init(
+                            Cipher.DECRYPT_MODE,
+                            contentKey,
+                            GCMParameterSpec(GCM_TAG_BITS, ivBuffer)
+                        )
+                        writeIntBigEndian(aadBuffer, 0, i)
+                        cipher.updateAAD(aadBuffer)
+                        val decodedLen = cipher.doFinal(cipherBuffer, 0, cipherLen, plainBuffer, 0)
+                        digest.update(plainBuffer, 0, decodedLen)
+                        totalVerified += decodedLen.toLong()
+                        onBytesVerified(totalVerified, header.plaintextLength)
+                    }
+                } finally {
+                    ivBuffer.fill(0)
+                    aadBuffer.fill(0)
+                    cipherBuffer.fill(0)
+                    plainBuffer.fill(0)
+                }
             }
 
             require(totalVerified == expectedPlaintextBytes) {
@@ -686,6 +968,14 @@ class KeystoreCryptoManager {
                 verifiedChunks = header.chunkCount,
                 sha256Hex = recomputedSha
             )
+        }
+    }
+
+    private inline fun <T> unwrapFuture(block: () -> T): T {
+        return try {
+            block()
+        } catch (ee: ExecutionException) {
+            throw ee.cause ?: ee
         }
     }
 
@@ -756,11 +1046,6 @@ class KeystoreCryptoManager {
         }
     }
 
-    /**
-     * Decrypts a single chunk [chunkIndex] using 64-bit Long offset math (supports > 4 GB files)
-     * and verifies the 128-bit AES-GCM authentication tag before returning bytes.
-     * Prefer [openDecryptSession] when reading multiple chunks to unwrap v2 DEKs only once.
-     */
     fun decryptChunk(raf: RandomAccessFile, header: VaultFileHeader, chunkIndex: Int): ByteArray {
         return decryptChunkWithKey(getOrCreateMasterKey(), raf, header, chunkIndex)
     }
@@ -806,14 +1091,11 @@ class KeystoreCryptoManager {
             )
         }
         val aad = ByteArray(4)
-        writeIntBigEndian(aad, chunkIndex)
+        writeIntBigEndian(aad, 0, chunkIndex)
         cipher.updateAAD(aad)
         return cipher.doFinal(ciphertext)
     }
 
-    /**
-     * Decrypts an entire encrypted file into RAM. Intended only for small images and thumbnails.
-     */
     fun decryptFileToBytes(file: File): ByteArray {
         openDecryptSession(file).use { session ->
             val header = session.header

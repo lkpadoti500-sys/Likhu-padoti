@@ -107,6 +107,16 @@ fun MediaImportScreen(
         }
     }
 
+    // 1b. Zero-permission system document picker strictly filtered to images & videos
+    // (preserves exact original filenames on Android 13–16 where Photo Picker masks DISPLAY_NAME).
+    val originalNamePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            onUrisSelected(uris)
+        }
+    }
+
     // 2. Android 11+ MediaStore.createDeleteRequest() / Android 10 RecoverableSecurityException launcher
     val deleteApprovalLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartIntentSenderForResult()
@@ -126,6 +136,11 @@ fun MediaImportScreen(
         photoPickerLauncher.launch(
             PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
         )
+    }
+
+    val launchOriginalNamePicker: () -> Unit = {
+        onPrepareSystemDialog()
+        originalNamePickerLauncher.launch(arrayOf("image/*", "video/*"))
     }
 
     var hasLaunchedOnce by rememberSaveable { mutableStateOf(false) }
@@ -266,17 +281,25 @@ fun MediaImportScreen(
                             }
 
                             if (!uiState.isProcessing) {
-                                TextButton(
-                                    onClick = launchPicker,
-                                    modifier = Modifier.testTag("add_more_media_button")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.AddPhotoAlternate,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text("Add")
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    TextButton(
+                                        onClick = launchOriginalNamePicker,
+                                        modifier = Modifier.testTag("add_original_name_media_button")
+                                    ) {
+                                        Text("Original Name")
+                                    }
+                                    TextButton(
+                                        onClick = launchPicker,
+                                        modifier = Modifier.testTag("add_more_media_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.AddPhotoAlternate,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text("Add")
+                                    }
                                 }
                             } else {
                                 Text(
@@ -443,6 +466,16 @@ fun MediaImportScreen(
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text("Open Photo Picker")
+                            }
+                            Spacer(modifier = Modifier.height(10.dp))
+                            OutlinedButton(
+                                onClick = launchOriginalNamePicker,
+                                shape = RoundedCornerShape(16.dp),
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("open_original_name_picker_button")
+                            ) {
+                                Text("Browse (Keep Original Names)")
                             }
                         }
                     }

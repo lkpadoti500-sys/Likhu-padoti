@@ -19,6 +19,7 @@ import com.example.data.security.EncryptedMediaDataSource
 import com.example.data.security.ExternalPlaybackManager
 import com.example.data.security.InMemoryThumbnailCache
 import com.example.data.security.KeystoreCryptoManager
+import com.example.data.security.MediaRestorer
 import com.example.data.security.OriginalMediaDeleter
 import com.example.domain.model.ImportItemStatus
 import com.example.domain.model.MediaType
@@ -226,26 +227,34 @@ class VaultEndToEndAuditTest {
 
     @Test
     fun encryption_v2Envelope_largeVideoStreamAndSessionReuse() {
-        // 8 MB synthetic video verifies CHUNK_MEDIUM envelope streaming + reused session throughput
-        val plaintext = generateDeterministicMedia(8 * 1024 * 1024)
+        // 32 MB synthetic video exercises the bounded multi-core parallel encrypt & verify pipelines
+        val plaintext = generateDeterministicMedia(32 * 1024 * 1024)
         val encryptedFile = File(tempRoot, "large_video.ovault")
 
+        val encStartNs = System.nanoTime()
         val outcome = cryptoManager.encryptStreamWithKey(
             secretKey = testKey,
             inputStream = ByteArrayInputStream(plaintext),
             destFile = encryptedFile,
-            expectedSizeBytes = plaintext.size.toLong()
+            expectedSizeBytes = plaintext.size.toLong(),
+            syncToDisk = false
         )
+        val encMs = (System.nanoTime() - encStartNs) / 1_000_000.0
+        val encMbPerSec = (plaintext.size / (1024.0 * 1024.0)) / (encMs / 1000.0)
         assertEquals(KeystoreCryptoManager.FORMAT_VERSION_V2, outcome.formatVersion)
         assertEquals(KeystoreCryptoManager.CHUNK_MEDIUM, outcome.chunkSize)
 
+        val verStartNs = System.nanoTime()
         val verified = cryptoManager.verifyEncryptedFileWithKey(
             secretKey = testKey,
             file = encryptedFile,
             expectedPlaintextBytes = plaintext.size.toLong(),
             expectedSha256Hex = outcome.plaintextSha256Hex
         )
+        val verMs = (System.nanoTime() - verStartNs) / 1_000_000.0
+        val verMbPerSec = (plaintext.size / (1024.0 * 1024.0)) / (verMs / 1000.0)
         assertTrue(verified.verified)
+        println(String.format("PARALLEL_BENCH: encrypt=%.1f MB/s (%.1f ms) verify=%.1f MB/s (%.1f ms)", encMbPerSec, encMs, verMbPerSec, verMs))
 
         val scratch = ByteArray(outcome.chunkSize)
         var offset = 0
@@ -413,9 +422,9 @@ class VaultEndToEndAuditTest {
         helper.writableDatabase.close()
         helper.close()
 
-        // Re-open with Room v2 + real MIGRATION_1_2
+        // Re-open with Room v3 + real MIGRATION_1_2 + MIGRATION_2_3
         val migratedDb = Room.databaseBuilder(context, VaultDatabase::class.java, dbFile.absolutePath)
-            .addMigrations(VaultDatabase.MIGRATION_1_2)
+            .addMigrations(VaultDatabase.MIGRATION_1_2, VaultDatabase.MIGRATION_2_3)
             .allowMainThreadQueries()
             .build()
         try {
@@ -426,10 +435,12 @@ class VaultEndToEndAuditTest {
             assertEquals(false, legacyItem?.isVerified)
             assertEquals(false, legacyItem?.originalDeleted)
             assertEquals(ImportItemStatus.COMPLETED.name, legacyItem?.importStatus)
+            assertEquals("", legacyItem?.originalRelativePath)
+            assertEquals("", legacyItem?.originalVolumeName)
 
-            // Cross-session duplicate detection by SHA-256
+            // Cross-session duplicate detection by SHA-256 + original folder path persistence
             assertEquals(0, dao.countBySha256("deadbeef"))
-            dao.insertAndVerify(
+            val insertedId = dao.insertAndVerify(
                 VaultMediaEntity(
                     displayName = "dup.jpg",
                     mimeType = "image/jpeg",
@@ -442,9 +453,14 @@ class VaultEndToEndAuditTest {
                     encryptedFilePath = "/files/vault_media/dup.ovault",
                     encryptedThumbPath = "",
                     integritySha256 = "deadbeef",
-                    isVerified = true
+                    isVerified = true,
+                    originalRelativePath = "DCIM/Camera/",
+                    originalVolumeName = "external_primary"
                 )
             )
+            val saved = dao.getById(insertedId)
+            assertEquals("DCIM/Camera/", saved?.originalRelativePath)
+            assertEquals("external_primary", saved?.originalVolumeName)
             assertEquals(1, dao.countBySha256("deadbeef"))
             assertEquals(0, dao.countBySha256(""))
         } finally {
@@ -587,5 +603,39 @@ class VaultEndToEndAuditTest {
         assertFalse("FileProvider must never be exported", provider!!.exported)
         assertTrue("FileProvider must grant temporary URI permissions", provider.grantUriPermissions)
         assertNotEquals(0, context.applicationInfo.minSdkVersion)
+    }
+
+    @Test
+    fun mediaRestorer_normalizesPathsSanitizesNamesAndExtractsRelativeFolder() {
+        // Traversal segments and backslashes are stripped safely
+        assertEquals("DCIM/Camera/", MediaRestorer.normalizeRelativePath("/DCIM\\../Camera/"))
+        assertEquals("Movies/Telegram/", MediaRestorer.normalizeRelativePath("Movies/Telegram"))
+        assertEquals("", MediaRestorer.normalizeRelativePath("   /../../  "))
+
+        // Full storage paths map cleanly to MediaStore RELATIVE_PATH values
+        assertEquals(
+            "DCIM/Camera/",
+            MediaRestorer.relativePathFromAbsolutePath("/storage/emulated/0/DCIM/Camera/IMG_2026.jpg")
+        )
+        assertEquals(
+            "Movies/",
+            MediaRestorer.relativePathFromAbsolutePath("/storage/ABCD-1234/Movies/Clip.mp4")
+        )
+        assertEquals(
+            "Pictures/Screenshots/",
+            MediaRestorer.relativePathFromAbsolutePath("/sdcard/Pictures/Screenshots/shot.png")
+        )
+
+        // Illegal filename characters replaced while preserving real original names and extensions
+        assertEquals(
+            "Holiday_2026_01.mp4",
+            MediaRestorer.sanitizeRestoreFileName("Holiday:2026/01.mp4", "video/mp4", MediaType.VIDEO)
+        )
+        assertEquals(
+            "VID_20261230_120000.mkv",
+            MediaRestorer.sanitizeRestoreFileName("VID_20261230_120000.mkv", "video/x-matroska", MediaType.VIDEO)
+        )
+        val fallbackPhoto = MediaRestorer.sanitizeRestoreFileName("   ", "image/jpeg", MediaType.PHOTO)
+        assertTrue(fallbackPhoto.startsWith("restored_") && fallbackPhoto.endsWith(".jpg"))
     }
 }

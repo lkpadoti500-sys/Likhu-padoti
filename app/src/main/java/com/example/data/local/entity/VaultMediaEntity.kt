@@ -69,7 +69,13 @@ data class VaultMediaEntity(
     val originalDeleted: Boolean = false,
 
     @ColumnInfo(name = "import_status", defaultValue = "'COMPLETED'")
-    val importStatus: String = ImportItemStatus.COMPLETED.name
+    val importStatus: String = ImportItemStatus.COMPLETED.name,
+
+    @ColumnInfo(name = "original_relative_path", defaultValue = "''")
+    val originalRelativePath: String = "",
+
+    @ColumnInfo(name = "original_volume_name", defaultValue = "''")
+    val originalVolumeName: String = ""
 ) {
     fun toDomain(): VaultMediaItem = VaultMediaItem(
         id = id,
@@ -89,6 +95,8 @@ data class VaultMediaEntity(
         integritySha256 = integritySha256,
         isVerified = isVerified,
         originalDeleted = originalDeleted,
-        importStatus = importStatus
+        importStatus = importStatus,
+        originalRelativePath = originalRelativePath,
+        originalVolumeName = originalVolumeName
     )
 }

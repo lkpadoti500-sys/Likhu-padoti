@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.data.local.prefs.VaultPreferences
+import com.example.data.security.MediaRestorer
 import com.example.domain.model.MediaType
 import com.example.domain.model.SortOption
 import com.example.domain.model.VaultMediaItem
@@ -19,6 +20,13 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
+data class RestoreDialogState(
+    val item: VaultMediaItem,
+    val isRestoring: Boolean = false,
+    val needsLegacyPermission: Boolean = false,
+    val lastRemoveFromVault: Boolean = true
+)
+
 data class VaultHomeUiState(
     val selectedTab: MediaType = MediaType.PHOTO,
     val searchQuery: String = "",
@@ -27,6 +35,7 @@ data class VaultHomeUiState(
     val items: List<VaultMediaItem> = emptyList(),
     val stats: VaultStats = VaultStats(),
     val itemToDelete: VaultMediaItem? = null,
+    val restoreState: RestoreDialogState? = null,
     val detailsItem: VaultMediaItem? = null,
     val isVerifyingIntegrity: Boolean = false,
     val verificationMessage: String? = null,
@@ -42,6 +51,7 @@ class VaultHomeViewModel(
     private val selectedTabFlow = MutableStateFlow(MediaType.PHOTO)
     private val searchQueryFlow = MutableStateFlow("")
     private val itemToDeleteFlow = MutableStateFlow<VaultMediaItem?>(null)
+    private val restoreStateFlow = MutableStateFlow<RestoreDialogState?>(null)
     private val detailsStateFlow = MutableStateFlow<Triple<VaultMediaItem?, Boolean, String?>>(
         Triple(null, false, null)
     )
@@ -63,9 +73,9 @@ class VaultHomeViewModel(
         },
         mediaItemsFlow,
         repository.observeStats(),
-        itemToDeleteFlow,
+        combine(itemToDeleteFlow, restoreStateFlow) { del, res -> del to res },
         combine(detailsStateFlow, statusMessageFlow) { d, s -> d to s }
-    ) { (tab, query, settings), items, stats, pendingDelete, (detailsTuple, message) ->
+    ) { (tab, query, settings), items, stats, (pendingDelete, restoreState), (detailsTuple, message) ->
         VaultHomeUiState(
             selectedTab = tab,
             searchQuery = query,
@@ -74,6 +84,7 @@ class VaultHomeViewModel(
             items = items,
             stats = stats,
             itemToDelete = pendingDelete,
+            restoreState = restoreState,
             detailsItem = detailsTuple.first,
             isVerifyingIntegrity = detailsTuple.second,
             verificationMessage = detailsTuple.third,
@@ -120,7 +131,7 @@ class VaultHomeViewModel(
         viewModelScope.launch {
             val result = repository.verifyStoredItemIntegrity(current)
             val ok = result.getOrDefault(false)
-            val updatedItem = if (ok) current.copy(isVerified = true) else current.copy(isVerified = false)
+            val updatedItem = current.copy(isVerified = ok)
             val msg = result.fold(
                 onSuccess = { passed ->
                     if (passed) "Integrity check passed (AES-256-GCM & SHA-256 verified)"
@@ -132,6 +143,59 @@ class VaultHomeViewModel(
             )
             detailsStateFlow.value = Triple(updatedItem, false, msg)
         }
+    }
+
+    fun requestRestore(item: VaultMediaItem) {
+        restoreStateFlow.value = RestoreDialogState(item = item)
+    }
+
+    fun dismissRestore() {
+        if (restoreStateFlow.value?.isRestoring == true) return
+        restoreStateFlow.value = null
+    }
+
+    fun confirmRestore(removeFromVault: Boolean) {
+        val active = restoreStateFlow.value ?: return
+        if (active.isRestoring) return
+        restoreStateFlow.value = active.copy(
+            isRestoring = true,
+            needsLegacyPermission = false,
+            lastRemoveFromVault = removeFromVault
+        )
+        viewModelScope.launch {
+            when (val result = repository.restoreMedia(active.item, removeFromVault)) {
+                is MediaRestorer.RestoreResult.Success -> {
+                    restoreStateFlow.value = null
+                    val suffix = if (removeFromVault) " (removed from vault)" else " (kept in vault)"
+                    statusMessageFlow.value =
+                        "Restored ${result.restoredFileName} → ${result.restoredRelativePath}$suffix"
+                }
+
+                is MediaRestorer.RestoreResult.RequiresLegacyPermission -> {
+                    restoreStateFlow.value = active.copy(
+                        isRestoring = false,
+                        needsLegacyPermission = true,
+                        lastRemoveFromVault = removeFromVault
+                    )
+                }
+
+                is MediaRestorer.RestoreResult.Failure -> {
+                    restoreStateFlow.value = null
+                    statusMessageFlow.value = "Restore failed: ${result.message}"
+                }
+            }
+        }
+    }
+
+    fun onLegacyRestorePermissionResult(granted: Boolean) {
+        val active = restoreStateFlow.value ?: return
+        if (!granted) {
+            restoreStateFlow.value = null
+            statusMessageFlow.value = "Storage permission required to restore on Android 9 and lower."
+            return
+        }
+        restoreStateFlow.value = active.copy(needsLegacyPermission = false)
+        confirmRestore(active.lastRemoveFromVault)
     }
 
     fun requestDelete(item: VaultMediaItem) {

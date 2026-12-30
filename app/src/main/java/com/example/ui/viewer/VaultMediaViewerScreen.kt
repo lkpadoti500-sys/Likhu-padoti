@@ -1,11 +1,14 @@
 package com.example.ui.viewer
 
+import android.Manifest
 import android.app.Activity
 import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
 import android.net.Uri
 import android.view.ViewGroup
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -51,8 +54,10 @@ import androidx.compose.material.icons.outlined.Fullscreen
 import androidx.compose.material.icons.outlined.FullscreenExit
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
+import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Replay10
+import androidx.compose.material.icons.outlined.Restore
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material3.AlertDialog
@@ -66,6 +71,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -131,6 +138,7 @@ import com.example.data.security.VaultKeyInvalidatedException
 import com.example.domain.model.MediaType
 import com.example.domain.model.VaultMediaItem
 import com.example.ui.components.MediaDetailsSheet
+import com.example.ui.components.RestoreMediaDialog
 import com.example.ui.components.VaultFormatters
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -154,9 +162,37 @@ fun VaultMediaViewerScreen(
     onRequestDelete: (VaultMediaItem) -> Unit,
     onConfirmDelete: () -> Unit,
     onDismissDelete: () -> Unit,
+    onRequestRestore: (VaultMediaItem) -> Unit,
+    onConfirmRestore: (Boolean) -> Unit,
+    onDismissRestore: () -> Unit,
+    onLegacyRestorePermissionResult: (Boolean) -> Unit,
+    onClearStatusMessage: () -> Unit,
+    onPrepareSystemDialog: () -> Unit,
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
+    val snackbarHostState = remember { SnackbarHostState() }
+    var showOverflowMenu by remember { mutableStateOf(false) }
+
+    val legacyWritePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+        onResult = onLegacyRestorePermissionResult
+    )
+
+    LaunchedEffect(uiState.restoreState?.needsLegacyPermission) {
+        if (uiState.restoreState?.needsLegacyPermission == true) {
+            onPrepareSystemDialog()
+            legacyWritePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        }
+    }
+
+    LaunchedEffect(uiState.statusMessage) {
+        val msg = uiState.statusMessage
+        if (msg != null) {
+            snackbarHostState.showSnackbar(msg)
+            onClearStatusMessage()
+        }
+    }
 
     LaunchedEffect(uiState.shouldClose) {
         if (uiState.shouldClose) onBack()
@@ -320,17 +356,15 @@ fun VaultMediaViewerScreen(
                         )
                     }
 
-                    if (currentItem.mediaType == MediaType.VIDEO) {
-                        IconButton(
-                            onClick = { onOpenExternalPlayer(currentItem) },
-                            modifier = Modifier.testTag("viewer_external_player_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Outlined.OpenInNew,
-                                contentDescription = "Play with external player",
-                                tint = Color.White
-                            )
-                        }
+                    IconButton(
+                        onClick = { onRequestRestore(currentItem) },
+                        modifier = Modifier.testTag("viewer_restore_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Restore,
+                            contentDescription = stringResource(R.string.cd_restore_media),
+                            tint = Color.White
+                        )
                     }
 
                     IconButton(
@@ -344,30 +378,74 @@ fun VaultMediaViewerScreen(
                         )
                     }
 
-                    IconButton(
-                        onClick = onToggleFullScreen,
-                        modifier = Modifier.testTag("viewer_fullscreen_button")
-                    ) {
-                        Icon(
-                            imageVector = if (uiState.isFullScreen) {
-                                Icons.Outlined.FullscreenExit
-                            } else {
-                                Icons.Outlined.Fullscreen
-                            },
-                            contentDescription = stringResource(R.string.cd_fullscreen),
-                            tint = Color.White
-                        )
-                    }
+                    Box {
+                        IconButton(
+                            onClick = { showOverflowMenu = true },
+                            modifier = Modifier.testTag("viewer_more_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.MoreVert,
+                                contentDescription = "More options",
+                                tint = Color.White
+                            )
+                        }
 
-                    IconButton(
-                        onClick = { onRequestDelete(currentItem) },
-                        modifier = Modifier.testTag("viewer_delete_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.DeleteOutline,
-                            contentDescription = stringResource(R.string.cd_delete_media),
-                            tint = Color.White
-                        )
+                        DropdownMenu(
+                            expanded = showOverflowMenu,
+                            onDismissRequest = { showOverflowMenu = false }
+                        ) {
+                            if (currentItem.mediaType == MediaType.VIDEO) {
+                                DropdownMenuItem(
+                                    text = { Text("Play with external player") },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Outlined.OpenInNew,
+                                            contentDescription = null
+                                        )
+                                    },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        onOpenExternalPlayer(currentItem)
+                                    },
+                                    modifier = Modifier.testTag("viewer_external_player_button")
+                                )
+                            }
+                            DropdownMenuItem(
+                                text = {
+                                    Text(if (uiState.isFullScreen) "Exit full screen" else "Full screen")
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = if (uiState.isFullScreen) {
+                                            Icons.Outlined.FullscreenExit
+                                        } else {
+                                            Icons.Outlined.Fullscreen
+                                        },
+                                        contentDescription = null
+                                    )
+                                },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    onToggleFullScreen()
+                                },
+                                modifier = Modifier.testTag("viewer_fullscreen_button")
+                            )
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.delete)) },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Outlined.DeleteOutline,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.error
+                                    )
+                                },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    onRequestDelete(currentItem)
+                                },
+                                modifier = Modifier.testTag("viewer_delete_button")
+                            )
+                        }
                     }
                 }
             }
@@ -420,6 +498,25 @@ fun VaultMediaViewerScreen(
                 }
             }
         }
+        SnackbarHost(
+            hostState = snackbarHostState,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(bottom = 16.dp)
+        )
+    }
+
+    uiState.restoreState?.let { restore ->
+        if (!restore.needsLegacyPermission) {
+            RestoreMediaDialog(
+                item = restore.item,
+                isRestoring = restore.isRestoring,
+                initialRemoveFromVault = restore.lastRemoveFromVault,
+                onConfirm = onConfirmRestore,
+                onDismiss = onDismissRestore
+            )
+        }
     }
 
     uiState.detailsItem?.let { item ->
@@ -428,6 +525,10 @@ fun VaultMediaViewerScreen(
             isVerifying = uiState.isVerifyingIntegrity,
             verificationResultText = uiState.verificationMessage,
             onVerifyIntegrity = onVerifyDetailsItem,
+            onRestore = {
+                onDismissDetails()
+                onRequestRestore(item)
+            },
             onDelete = { onRequestDelete(item) },
             onDismiss = onDismissDetails
         )
