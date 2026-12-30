@@ -92,6 +92,7 @@ fun MediaImportScreen(
     onCancelActiveImport: () -> Unit,
     onRetryFailed: () -> Unit,
     onRetryItem: (Uri) -> Unit,
+    onRetryDeleteOriginals: () -> Unit,
     onConsumeDeletionPrompt: () -> Unit,
     onSystemDeleteApprovalResult: (Boolean) -> Unit,
     onLegacyStoragePermissionResult: (Boolean) -> Unit,
@@ -515,7 +516,24 @@ fun MediaImportScreen(
                                         modifier = Modifier.size(18.dp)
                                     )
                                     Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Retry Failed")
+                                    Text("Retry Failed", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            } else if (uiState.hasKeptOriginals) {
+                                OutlinedButton(
+                                    onClick = onRetryDeleteOriginals,
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier
+                                        .weight(1.25f)
+                                        .height(52.dp)
+                                        .testTag("retry_delete_originals_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.DeleteOutline,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Delete Originals", maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                             }
                             Button(

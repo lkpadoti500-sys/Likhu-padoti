@@ -7,21 +7,30 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import androidx.activity.result.IntentSenderRequest
 import androidx.core.content.ContextCompat
 import com.example.domain.model.MediaType
+import java.io.FileNotFoundException
 
 /**
  * Handles Android version-aware permanent deletion of original media strictly AFTER encryption
  * and cryptographic integrity verification succeed:
  *  - Android 11+ (API 30+): Uses [MediaStore.createDeleteRequest] system approval dialog.
+ *    Resolves local Photo Picker URIs (`content://media/picker/...`) and DocumentsContract media
+ *    URIs directly without requiring `READ_MEDIA_IMAGES` / `READ_MEDIA_VIDEO` permissions.
  *  - Android 10 (API 29): Uses direct ContentResolver delete or [RecoverableSecurityException] approval.
  *  - Android 7–9 (API 24–28): Uses legacy WRITE_EXTERNAL_STORAGE runtime permission flow.
  *
- * Always verifies deletion status afterward rather than assuming a delete call succeeded.
+ * Always checks actual resolution / result status before marking an original as deleted.
  */
 class OriginalMediaDeleter(private val context: Context) {
+
+    companion object {
+        private const val MEDIA_DOCUMENTS_AUTHORITY = "com.android.providers.media.documents"
+        private const val LOCAL_PHOTO_PICKER_SEGMENT = "com.android.providers.media.photopicker"
+    }
 
     data class DeleteTarget(
         val originalUri: Uri,
@@ -48,37 +57,40 @@ class OriginalMediaDeleter(private val context: Context) {
             val reason: String? = null
         ) : DeletePreparationResult()
 
-        /** Cannot request deletion (e.g., Photo Picker URI not resolvable to a deletable MediaStore URI). */
+        /** Cannot request deletion (e.g., cloud-only Photo Picker URI or non-MediaStore provider). */
         data class Unavailable(
             val targets: List<DeleteTarget>,
             val reason: String
         ) : DeletePreparationResult()
     }
 
+    private fun collectionFor(mediaType: MediaType): Uri =
+        if (mediaType == MediaType.VIDEO) {
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        } else {
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        }
+
     /**
-     * Resolves a Photo Picker or document URI into a deletable MediaStore content URI when possible.
+     * Resolves a Photo Picker, DocumentsContract, or MediaStore URI into a deletable canonical
+     * MediaStore content URI without relying on `READ_MEDIA_IMAGES`/`READ_MEDIA_VIDEO` queries
+     * (which return 0 rows under Scoped Storage on Android 11–16 even when the file exists).
      */
     fun resolveMediaStoreUri(uri: Uri, mediaType: MediaType): Uri? {
-        // Already a standard MediaStore media URI (not a picker virtual URI)
-        if (uri.authority == MediaStore.AUTHORITY &&
-            uri.path?.startsWith("/picker") == false
-        ) {
+        val authority = uri.authority ?: return null
+        val path = uri.path.orEmpty()
+
+        // 1. Already a canonical MediaStore media URI (not a Photo Picker virtual URI).
+        if (authority == MediaStore.AUTHORITY && !path.startsWith("/picker")) {
             return uri
         }
 
-        // Photo Picker URI format: content://media/picker/.../<media_id> or content://media/picker_get_content/...
-        if (uri.authority == MediaStore.AUTHORITY && uri.path?.startsWith("/picker") == true) {
-            val numericId = uri.lastPathSegment?.toLongOrNull()
-            if (numericId != null) {
-                val collection = if (mediaType == MediaType.VIDEO) {
-                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-                } else {
-                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-                }
-                val candidate = ContentUris.withAppendedId(collection, numericId)
-                if (uriExists(candidate) == true) return candidate
-            }
-            // Fallback: try MediaStore.getMediaUri on API 33+ if available
+        // 2. Android Photo Picker URI:
+        //    content://media/picker/<userId>/com.android.providers.media.photopicker/media/<id>
+        //    content://media/picker_get_content/<userId>/com.android.providers.media.photopicker/media/<id>
+        //    content://media/picker/<id>
+        if (authority == MediaStore.AUTHORITY && path.startsWith("/picker")) {
+            // Try official platform mapping first (works when caller has access / on supported OS builds).
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val fromSystem = runCatching {
                     MediaStore.getMediaUri(context, uri)
@@ -87,10 +99,50 @@ class OriginalMediaDeleter(private val context: Context) {
                     return fromSystem
                 }
             }
+
+            // Never guess local MediaStore IDs for cloud picker providers (e.g. Google Photos cloud).
+            val segments = uri.pathSegments
+            val isCloudPicker = segments.any { it.contains("cloudpicker", ignoreCase = true) }
+            val isLocalMediaProviderPicker = !isCloudPicker && (
+                segments.any { it.equals(LOCAL_PHOTO_PICKER_SEGMENT, ignoreCase = true) } ||
+                    segments.size <= 3
+                )
+            if (isLocalMediaProviderPicker) {
+                val numericId = uri.lastPathSegment
+                    ?.substringAfterLast(':')
+                    ?.toLongOrNull()
+                if (numericId != null && numericId > 0L) {
+                    // Return canonical MediaStore URI directly WITHOUT gating on uriExists(candidate):
+                    // without READ_MEDIA_* permission, Scoped Storage hides other apps' rows from query(),
+                    // yet MediaStore.createDeleteRequest() still resolves the ID inside the OS and deletes it.
+                    return ContentUris.withAppendedId(collectionFor(mediaType), numericId)
+                }
+            }
             return null
         }
 
-        // Generic document provider fallback (API 29+)
+        // 3. DocumentsContract media provider (fallback used by PickMultipleVisualMedia on API 24–32 / OEMs):
+        //    content://com.android.providers.media.documents/document/video%3A12345
+        //    content://com.android.providers.media.documents/document/image%3A12345
+        if (authority == MEDIA_DOCUMENTS_AUTHORITY) {
+            val docId = runCatching {
+                DocumentsContract.getDocumentId(uri)
+            }.getOrNull() ?: uri.lastPathSegment
+            if (!docId.isNullOrBlank()) {
+                val typePrefix = docId.substringBefore(':', missingDelimiterValue = "").lowercase()
+                val numericId = docId.substringAfterLast(':').toLongOrNull()
+                if (numericId != null && numericId > 0L) {
+                    val collection = when (typePrefix) {
+                        "video" -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                        "image" -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                        else -> collectionFor(mediaType)
+                    }
+                    return ContentUris.withAppendedId(collection, numericId)
+                }
+            }
+        }
+
+        // 4. Generic document provider fallback (API 29+).
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val fromSystem = runCatching { MediaStore.getMediaUri(context, uri) }.getOrNull()
             if (fromSystem != null && fromSystem.path?.startsWith("/picker") == false) {
@@ -113,7 +165,7 @@ class OriginalMediaDeleter(private val context: Context) {
         if (resolvedPairs.isEmpty()) {
             return DeletePreparationResult.Unavailable(
                 targets = targets,
-                reason = "Original media URI cannot be deleted directly by system MediaStore"
+                reason = "Encrypted safely. Original could not be deleted automatically (cloud-only or restricted URI)."
             )
         }
 
@@ -121,18 +173,54 @@ class OriginalMediaDeleter(private val context: Context) {
 
         return when {
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> {
-                try {
-                    val uris = resolvedPairs.map { it.second }
-                    val pendingIntent = MediaStore.createDeleteRequest(resolver, uris)
-                    val request = IntentSenderRequest.Builder(pendingIntent.intentSender).build()
+                val batchRequest = runCatching {
+                    val pendingIntent = MediaStore.createDeleteRequest(
+                        resolver,
+                        resolvedPairs.map { it.second }
+                    )
                     DeletePreparationResult.RequiresUserApproval(
-                        intentSenderRequest = request,
+                        intentSenderRequest = IntentSenderRequest.Builder(pendingIntent.intentSender).build(),
                         targets = resolvedPairs.map { it.first }
+                    )
+                }.getOrNull()
+
+                if (batchRequest != null) {
+                    return batchRequest
+                }
+
+                // If the batch failed (e.g., 1 item was cloud-only, already deleted, or stored under
+                // MediaStore.Files), isolate valid local MediaStore URIs individually so the rest still delete.
+                val validPairs = mutableListOf<Pair<DeleteTarget, Uri>>()
+                var lastError: String? = null
+                for ((target, primaryUri) in resolvedPairs) {
+                    val acceptedUri = findAcceptedDeleteUriApi30(resolver, primaryUri) { err ->
+                        lastError = err
+                    }
+                    if (acceptedUri != null) {
+                        validPairs.add(target to acceptedUri)
+                    }
+                }
+
+                if (validPairs.isEmpty()) {
+                    return DeletePreparationResult.Unavailable(
+                        targets = targets,
+                        reason = lastError ?: "Original media could not be requested for deletion from system storage."
+                    )
+                }
+
+                try {
+                    val pendingIntent = MediaStore.createDeleteRequest(
+                        resolver,
+                        validPairs.map { it.second }
+                    )
+                    DeletePreparationResult.RequiresUserApproval(
+                        intentSenderRequest = IntentSenderRequest.Builder(pendingIntent.intentSender).build(),
+                        targets = validPairs.map { it.first }
                     )
                 } catch (t: Throwable) {
                     DeletePreparationResult.Unavailable(
                         targets = targets,
-                        reason = t.message ?: "Unable to launch system delete request"
+                        reason = t.message ?: "Unable to launch system delete request."
                     )
                 }
             }
@@ -143,7 +231,7 @@ class OriginalMediaDeleter(private val context: Context) {
                 for ((target, mediaUri) in resolvedPairs) {
                     try {
                         val rows = resolver.delete(mediaUri, null, null)
-                        if (rows > 0 && uriExists(mediaUri) == false) {
+                        if (rows > 0 && uriExists(mediaUri) != true) {
                             deleted.add(target.originalUri)
                         } else {
                             failed.add(target.originalUri)
@@ -177,7 +265,7 @@ class OriginalMediaDeleter(private val context: Context) {
                     val success = runCatching {
                         resolver.delete(mediaUri, null, null) > 0
                     }.getOrDefault(false)
-                    if (success && uriExists(mediaUri) == false) {
+                    if (success && uriExists(mediaUri) != true) {
                         deleted.add(target.originalUri)
                     } else {
                         failed.add(target.originalUri)
@@ -188,19 +276,70 @@ class OriginalMediaDeleter(private val context: Context) {
         }
     }
 
+    private fun findAcceptedDeleteUriApi30(
+        resolver: android.content.ContentResolver,
+        primaryUri: Uri,
+        onError: (String?) -> Unit
+    ): Uri? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        val candidates = buildList {
+            add(primaryUri)
+            val id = runCatching { ContentUris.parseId(primaryUri) }.getOrNull()
+            if (id != null && id > 0L) {
+                val filesUri = MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL, id)
+                if (filesUri != primaryUri) add(filesUri)
+            }
+        }
+        for (candidate in candidates) {
+            try {
+                MediaStore.createDeleteRequest(resolver, listOf(candidate))
+                return candidate
+            } catch (t: Throwable) {
+                onError(t.message)
+            }
+        }
+        return null
+    }
+
     /**
-     * Actively probes each target URI after user approval to verify permanent removal.
-     * Never trusts Activity result codes alone.
+     * Checks each target URI after the OS delete confirmation dialog completes.
+     *
+     * On Android 11+ without `READ_MEDIA_IMAGES`/`READ_MEDIA_VIDEO`, Scoped Storage may hide
+     * MediaStore rows from `query()` even before deletion. Therefore:
+     *  - If `uriExists(mediaUri) == true`: the original is definitively still present.
+     *  - If `mediaUri == null`: deletion cannot be verified (never falsely claim deleted).
+     *  - If `userApproved == true` (`Activity.RESULT_OK` from `MediaStore.createDeleteRequest`)
+     *    and `uriExists(mediaUri) != true`: confirmed deleted unless `originalUri` still opens
+     *    with a readable file descriptor AND `uriExists` returned `null`.
      */
-    fun verifyDeleted(targets: List<DeleteTarget>): Pair<Set<Uri>, Set<Uri>> {
+    fun verifyDeleted(
+        targets: List<DeleteTarget>,
+        userApproved: Boolean = false
+    ): Pair<Set<Uri>, Set<Uri>> {
         val deleted = mutableSetOf<Uri>()
         val stillPresent = mutableSetOf<Uri>()
         for (target in targets) {
             val mediaUri = resolveMediaStoreUri(target.originalUri, target.mediaType)
-            if (mediaUri == null || uriExists(mediaUri) == false) {
-                deleted.add(target.originalUri)
-            } else {
+            if (mediaUri == null) {
                 stillPresent.add(target.originalUri)
+                continue
+            }
+            when (uriExists(mediaUri)) {
+                true -> stillPresent.add(target.originalUri)
+                false -> {
+                    if (userApproved || !canOpenOriginalUri(target.originalUri)) {
+                        deleted.add(target.originalUri)
+                    } else {
+                        stillPresent.add(target.originalUri)
+                    }
+                }
+                null -> {
+                    if (userApproved && !canOpenOriginalUri(target.originalUri)) {
+                        deleted.add(target.originalUri)
+                    } else {
+                        stillPresent.add(target.originalUri)
+                    }
+                }
             }
         }
         return deleted to stillPresent
@@ -221,7 +360,7 @@ class OriginalMediaDeleter(private val context: Context) {
             val removed = runCatching {
                 context.contentResolver.delete(mediaUri, null, null) > 0
             }.getOrDefault(false)
-            if (removed && uriExists(mediaUri) == false) {
+            if (removed && uriExists(mediaUri) != true) {
                 deleted.add(target.originalUri)
             } else {
                 failed.add(target.originalUri)
@@ -230,11 +369,22 @@ class OriginalMediaDeleter(private val context: Context) {
         return deleted to failed
     }
 
+    private fun canOpenOriginalUri(uri: Uri): Boolean {
+        return try {
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { true } ?: false
+        } catch (_: FileNotFoundException) {
+            false
+        } catch (_: SecurityException) {
+            false
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     /**
      * Checks whether a MediaStore URI still resolves.
-     * Returns `true` if present, `false` if definitively absent, or `null` if unverifiable
-     * (e.g., SecurityException or transient provider failure) so callers never falsely claim
-     * an original file was deleted.
+     * Returns `true` if present, `false` if 0 rows returned, or `null` if unverifiable
+     * (e.g., SecurityException or transient provider failure).
      */
     private fun uriExists(uri: Uri): Boolean? {
         return try {

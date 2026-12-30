@@ -514,6 +514,67 @@ class VaultEndToEndAuditTest {
     }
 
     @Test
+    fun originalMediaDeleter_resolvesPickerAndDocumentsUrisWithoutReadPermission() {
+        val deleter = OriginalMediaDeleter(context)
+
+        val videoPickerUri = Uri.parse(
+            "content://media/picker/0/com.android.providers.media.photopicker/media/1000012345"
+        )
+        assertEquals(
+            "content://media/external/video/media/1000012345",
+            deleter.resolveMediaStoreUri(videoPickerUri, MediaType.VIDEO)?.toString()
+        )
+
+        val imageGetContentPickerUri = Uri.parse(
+            "content://media/picker_get_content/0/com.android.providers.media.photopicker/media/1000067890"
+        )
+        assertEquals(
+            "content://media/external/images/media/1000067890",
+            deleter.resolveMediaStoreUri(imageGetContentPickerUri, MediaType.PHOTO)?.toString()
+        )
+
+        val docVideoUri = Uri.parse(
+            "content://com.android.providers.media.documents/document/video%3A42"
+        )
+        assertEquals(
+            "content://media/external/video/media/42",
+            deleter.resolveMediaStoreUri(docVideoUri, MediaType.VIDEO)?.toString()
+        )
+
+        val docImageUri = Uri.parse(
+            "content://com.android.providers.media.documents/document/image%3A99"
+        )
+        assertEquals(
+            "content://media/external/images/media/99",
+            deleter.resolveMediaStoreUri(docImageUri, MediaType.PHOTO)?.toString()
+        )
+    }
+
+    @Test
+    fun originalMediaDeleter_rejectsCloudPickerUrisAndNeverFalselyVerifiesDeletion() {
+        val deleter = OriginalMediaDeleter(context)
+
+        val cloudUri = Uri.parse(
+            "content://media/picker/0/com.google.android.apps.photos.cloudpicker/media/AF1QipAbc123"
+        )
+        assertEquals(null, deleter.resolveMediaStoreUri(cloudUri, MediaType.VIDEO))
+
+        val cloudNumericUri = Uri.parse(
+            "content://media/picker/0/com.google.android.apps.photos.cloudpicker/media/123456"
+        )
+        assertEquals(null, deleter.resolveMediaStoreUri(cloudNumericUri, MediaType.PHOTO))
+
+        val target = OriginalMediaDeleter.DeleteTarget(
+            originalUri = cloudUri,
+            mediaType = MediaType.VIDEO,
+            vaultMediaId = 7L
+        )
+        val (deleted, stillPresent) = deleter.verifyDeleted(listOf(target), userApproved = true)
+        assertTrue("Unresolvable cloud URI must never be marked deleted", deleted.isEmpty())
+        assertTrue(cloudUri in stillPresent)
+    }
+
+    @Test
     fun fileProvider_isPrivateNotExported() {
         val pkgInfo = context.packageManager.getPackageInfo(
             context.packageName,

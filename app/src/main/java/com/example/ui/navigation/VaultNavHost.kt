@@ -203,6 +203,7 @@ fun VaultNavHost(
                 onCancelActiveImport = viewModel::cancelActiveImport,
                 onRetryFailed = viewModel::retryFailed,
                 onRetryItem = viewModel::retrySingleItem,
+                onRetryDeleteOriginals = viewModel::retryDeleteOriginals,
                 onConsumeDeletionPrompt = viewModel::consumeDeletionPrompt,
                 onSystemDeleteApprovalResult = { approved ->
                     container.suppressNextBackgroundLock = false

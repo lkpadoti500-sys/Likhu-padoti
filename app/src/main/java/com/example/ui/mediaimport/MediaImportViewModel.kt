@@ -54,6 +54,8 @@ data class MediaImportUiState(
     val selectedVideoCount: Int get() = items.count { it.selected && it.mediaType == MediaType.VIDEO }
     val totalSelectedBytes: Long get() = items.filter { it.selected }.sumOf { it.sizeBytes }
     val hasFailedItems: Boolean get() = items.any { it.status == ImportItemStatus.FAILED }
+    val hasKeptOriginals: Boolean
+        get() = items.any { it.status == ImportItemStatus.ENCRYPTED_ORIGINAL_KEPT && it.vaultMediaId != null }
 }
 
 class MediaImportViewModel(
@@ -143,6 +145,25 @@ class MediaImportViewModel(
         val target = _uiState.value.items.find { it.uri == uri && it.status == ImportItemStatus.FAILED }
             ?: return
         startImportBatch(listOf(target.copy(selected = true)))
+    }
+
+    fun retryDeleteOriginals() {
+        if (_uiState.value.isProcessing) return
+        val targets = _uiState.value.items.mapNotNull { item ->
+            val mediaId = item.vaultMediaId
+            if (item.status == ImportItemStatus.ENCRYPTED_ORIGINAL_KEPT && mediaId != null) {
+                OriginalMediaDeleter.DeleteTarget(
+                    originalUri = item.uri,
+                    mediaType = item.mediaType,
+                    vaultMediaId = mediaId
+                )
+            } else null
+        }
+        if (targets.isEmpty()) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isProcessing = true, statusBanner = "Requesting system permission to delete originals…") }
+            prepareAndTriggerDeletion(targets)
+        }
     }
 
     fun cancelActiveImport() {
@@ -345,7 +366,7 @@ class MediaImportViewModel(
                 applyDeletionOutcome(
                     targets = targets,
                     deletedUris = emptySet(),
-                    keptMessage = "Encrypted Successfully - Original Not Deleted"
+                    keptMessage = preparation.reason
                 )
             }
         }
@@ -408,7 +429,7 @@ class MediaImportViewModel(
             }
 
             val (deletedUris, stillPresentUris) = withContext(Dispatchers.IO) {
-                originalMediaDeleter.verifyDeleted(targets)
+                originalMediaDeleter.verifyDeleted(targets, userApproved = true)
             }
             allBatchDeleteTargets = emptyList()
             applyDeletionOutcome(
@@ -506,6 +527,8 @@ class MediaImportViewModel(
 
         val banner = when {
             keptMessage.startsWith("Import cancelled", ignoreCase = true) -> keptMessage
+            keptMessage.contains("cloud-only", ignoreCase = true) ||
+                keptMessage.contains("restricted URI", ignoreCase = true) -> keptMessage
             keptIds.isNotEmpty() && deletedIds.isEmpty() ->
                 "Encrypted Successfully - Original Not Deleted"
             keptIds.isNotEmpty() ->
